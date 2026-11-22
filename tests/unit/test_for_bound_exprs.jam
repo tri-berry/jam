@@ -15,9 +15,37 @@ const UNTYPED = 600;
 const ZERO = 0;
 const TWO = 2;
 const MINUS_THREE = -3;
+comp const COMP_U32: u32 = 600;
+comp const COMP_I16: i16 = 300;
+comp const COMP_UNTYPED = 600;
+comp const COMP_SHIFT: u8 = 10;
+comp const COMP_SMALL: u8 = 200;
+comp const COMP_FIVE: u8 = 5;
+comp const COMP_FIVE_U32: u32 = 5;
 const Holder = struct { n: u32 };
 
 fn threeHundred() u32 { return 300; }
+
+// A `comp` parameter folds to a 64-bit value in the specialized body; its
+// type is only in the signature. The bodies only compile if the index has
+// the parameter's type.
+fn countCompParam(comp k: u32) u32 {
+    var c: u32 = 0;
+    for i in 0:k {
+        var same: u32 = i;
+        c = c + 1;
+    }
+    return c;
+}
+
+fn countCompParamExpr(comp k: u16) u32 {
+    var c: u32 = 0;
+    for i in 0:k + 1 {
+        var same: u16 = i;
+        c = c + 1;
+    }
+    return c;
+}
 
 fn countedBound(calls: *mut u32) u32 {
     calls.* = calls.* + 1;
@@ -360,6 +388,139 @@ tfn runtimeArithmeticIsNotChecked() {
         count = count + 1;
     }
     assert(count, 5);
+}
+
+// A typed comp binding gives the index its declared type. A comp value takes
+// the type of wherever it is used, so these all counted in u64. Each body
+// stores the index in a variable of the expected type, which only compiles
+// when the index has exactly that type.
+tfn typedCompConstEnd() {
+    var count: u32 = 0;
+    for i in 0:COMP_U32 {
+        var same: u32 = i;
+        count = count + 1;
+    }
+    assert(count, 600);
+    var total: i16 = 0;
+    for i in 0:COMP_I16 {
+        var same: i16 = i;
+        total = total + 1;
+    }
+    assert(total, 300);
+}
+
+tfn untypedCompConstEndCountsInU64() {
+    var count: u32 = 0;
+    for i in 0:COMP_UNTYPED {
+        var same: u64 = i;
+        count = count + 1;
+    }
+    assert(count, 600);
+}
+
+tfn typedLocalCompBindings() {
+    comp const limit: u16 = 400;
+    var count: u32 = 0;
+    for i in 0:limit {
+        var same: u16 = i;
+        count = count + 1;
+    }
+    assert(count, 400);
+    comp var top: u32 = 300;
+    count = 0;
+    for i in 0:top + 1 {
+        var same: u32 = i;
+        count = count + 1;
+    }
+    assert(count, 301);
+}
+
+// A shift's amount does not type the bound: `1 << SH` with a u8 `SH` is not
+// a u8 (1024 "did not fit `u8`").
+tfn compShiftAmountDoesNotTypeTheBound() {
+    var count: u32 = 0;
+    for i in 0:(1 << COMP_SHIFT) {
+        count = count + 1;
+    }
+    assert(count, 1024);
+}
+
+// Two typed comp operands meet at the wider type, in either order.
+tfn typedCompArithmeticIsOrderIndependent() {
+    var count: u32 = 0;
+    for i in 0:COMP_SMALL + COMP_U32 {
+        var same: u32 = i;
+        count = count + 1;
+    }
+    assert(count, 800);
+    count = 0;
+    for i in 0:COMP_U32 + COMP_SMALL {
+        var same: u32 = i;
+        count = count + 1;
+    }
+    assert(count, 800);
+}
+
+// A comp value's declared type yields to a bound it cannot share a type
+// with, as comp values do everywhere else. These all compiled before comp
+// bounds were typed and must keep their counts.
+tfn compBoundYieldsToTheOtherBound() {
+    var count: u32 = 0;
+    for i in COMP_FIVE:1000 {
+        count = count + 1;
+    }
+    assert(count, 995);
+    count = 0;
+    for i in -5:COMP_FIVE {
+        count = count + 1;
+    }
+    assert(count, 10);
+    count = 0;
+    for i in 1000:COMP_FIVE {
+        count = count + 1;
+    }
+    assert(count, 0);
+    var lo: i64 = 2;
+    count = 0;
+    for i in lo:COMP_FIVE_U32 {
+        var same: i64 = i;
+        count = count + 1;
+    }
+    assert(count, 3);
+}
+
+// ...and keeps its type where the other bound fits it.
+tfn compStartKeepsItsTypeWhenTheEndFits() {
+    var count: u32 = 0;
+    for i in COMP_FIVE:200 {
+        var same: u8 = i;
+        count = count + 1;
+    }
+    assert(count, 195);
+}
+
+tfn typedCompParameterBound() {
+    assert(countCompParam(4), 4);
+    assert(countCompParam(300), 300);
+    assert(countCompParamExpr(2), 3);
+}
+
+// The comp bound keeps its own type against a narrower typed start, and the
+// index widens to it.
+tfn typedCompConstAgainstNarrowerStart() {
+    var lo: u8 = 2;
+    var count: u32 = 0;
+    for i in lo:COMP_U32 {
+        var same: u32 = i;
+        count = count + 1;
+    }
+    assert(count, 598);
+    count = 0;
+    for i in COMP_U32 - 100:COMP_U32 {
+        var same: u32 = i;
+        count = count + 1;
+    }
+    assert(count, 100);
 }
 
 // Bounds are read once, before the first iteration.

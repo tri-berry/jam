@@ -1,0 +1,20 @@
+// A `break` in a cfn called from another cfn's loop is still outside any
+// loop of its own: it must not break the caller's loop.
+// expect-error: cfn `total` failed to evaluate at compile time
+
+cfn helper(n: u32) u32 {
+    if (n == 2) { break; }
+    return n;
+}
+
+cfn total(n: u32) u32 {
+    var s: u32 = 0;
+    for i in 0:n {
+        s = s + helper(i);
+    }
+    return s;
+}
+
+fn main() u8 {
+    return total(4) as u8;
+}

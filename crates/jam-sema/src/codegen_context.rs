@@ -174,6 +174,10 @@ pub struct CodegenContext<'ctx> {
     // before a comp-instantiated fn clone's body is lowered, so a body
     // reference to a comp param (`k`) folds to the call-site constant.
     current_comp_subst: RefCell<HashMap<String, ComptimeValue>>,
+    /// The declared type of each comp param in `current_comp_subst`. The
+    /// values fold at 64 bits and the clone's signature drops the comp
+    /// params, so this is where a body can still learn their types.
+    current_comp_param_types: RefCell<HashMap<String, TypeIdx>>,
 
     // Variadic-pack context stack, parallel to instantiated-clone body
     // lowering: `Some((pack_name, len))` while a variadic cfn clone's body is
@@ -315,6 +319,7 @@ impl<'ctx> CodegenContext<'ctx> {
             requalify_map: RefCell::new(HashMap::new()),
             current_subst: RefCell::new(Vec::new()),
             current_comp_subst: RefCell::new(HashMap::new()),
+            current_comp_param_types: RefCell::new(HashMap::new()),
             current_pack: RefCell::new(Vec::new()),
             c_sigs: RefCell::new(HashMap::new()),
             anon_structs: RefCell::new(HashMap::new()),
@@ -1390,6 +1395,15 @@ impl<'ctx> CodegenContext<'ctx> {
     /// Clear the comp-value substitution map.
     pub fn clear_current_comp_subst(&self) {
         self.current_comp_subst.borrow_mut().clear();
+        self.current_comp_param_types.borrow_mut().clear();
+    }
+    /// Install the declared types of the comp params being substituted.
+    pub fn set_current_comp_param_types(&self, t: HashMap<String, TypeIdx>) {
+        *self.current_comp_param_types.borrow_mut() = t;
+    }
+    /// The declared types of the active comp params.
+    pub fn current_comp_param_types(&self) -> HashMap<String, TypeIdx> {
+        self.current_comp_param_types.borrow().clone()
     }
     /// Bind the active comp-value substitutions into `scope`, so a body
     /// reference to a comp param folds to its call-site constant. Bound last to

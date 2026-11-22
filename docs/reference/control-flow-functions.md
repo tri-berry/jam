@@ -51,7 +51,8 @@ such as `0`, an untyped `const`, or arithmetic over those) takes the other bound
 `for i in 0:n + 1` with a `u32` `n` counts in `u32`. When both bounds have a type, the
 index is the wider of the two; they must agree on signedness. When neither does
 (`0:16`, `0:(32 * 24)`), the index is a `u64`, or an `i64` if either bound is negative
-(`-3:3`).
+(`-3:3`). A typed `comp` binding counts as typed: `for i in 0:N` with
+`comp const N: u32` counts in `u32`.
 
 A bound made only of constants is checked at compile time: if its value does not fit
 the type it is given (`lo:(5 - 8)` with a `u32` `lo`), that is an error, not a wrap.

@@ -1,0 +1,13 @@
+// `break` with no loop around it in compile-time code. It used to be
+// ignored; left as a plain "stop" it would end the function without a
+// return value.
+// expect-error: cfn `stray` failed to evaluate at compile time
+
+cfn stray(n: u32) u32 {
+    if (n > 2) { break; }
+    return n;
+}
+
+fn main() u8 {
+    return stray(5) as u8;
+}

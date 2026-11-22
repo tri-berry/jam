@@ -1,0 +1,14 @@
+// A compile-time range loop counts against the iteration cap like `while`.
+// expect-error: cfn `spin` failed to evaluate at compile time
+
+cfn spin() u32 {
+    var c: u32 = 0;
+    for i in 0:4000000000 {
+        c = c + 1;
+    }
+    return c;
+}
+
+fn main() u8 {
+    return spin() as u8;
+}

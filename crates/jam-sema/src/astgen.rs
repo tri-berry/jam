@@ -54,6 +54,8 @@ struct CompBindingInfo {
     decl_depth: u32,
     /// `comp const` rejects reassignment.
     is_const: bool,
+    /// The annotated type, or `NONE` for `comp const X = E;`.
+    declared: TypeIdx,
 }
 
 struct AstGenCtx<'a, 'ctx> {
@@ -84,6 +86,10 @@ struct AstGenCtx<'a, 'ctx> {
     /// consts, comp params) are absent, so they never match the
     /// comp-assignment path.
     comp_bind_info: Vec<HashMap<String, CompBindingInfo>>,
+    /// The declared type of each `comp` parameter of the function being
+    /// lowered. Its value lives in `comp_scope`, folded at 64 bits, so the
+    /// signature is the only place the type is written down.
+    comp_param_types: HashMap<String, TypeIdx>,
     /// Depth of runtime conditional control flow (if / while / for / match arm
     /// bodies). `comp if` arms do NOT count: their statements lower inline and
     /// execute unconditionally.
@@ -2757,6 +2763,7 @@ fn astgen_var_decl(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
             CompBindingInfo {
                 decl_depth: gctx.runtime_cond_depth,
                 is_const: is_const_binding,
+                declared,
             },
         );
         if let Some(frame) = gctx.local_scopes.last_mut() {
@@ -4090,6 +4097,24 @@ fn astgen_comp_instantiated_call(
         let _ = jir_declare_prototype(&jfn, gctx.ctx);
         gctx.ctx.push_body_module(fn_ast.module_path.clone());
         gctx.ctx.set_current_comp_subst(comp_subst);
+        // The comp params' types as this instantiation sees them (`comp k: T`
+        // with `T` bound to u16 is a u16).
+        gctx.ctx.set_current_comp_param_types(
+            fn_ast
+                .args
+                .iter()
+                .filter(|p| p.is_comp)
+                .map(|p| {
+                    let t = crate::generics::substitute_type(
+                        p.ty,
+                        &type_subst,
+                        &gctx.ctx.type_pool,
+                        &gctx.ctx.string_pool,
+                    );
+                    (p.name.clone(), t)
+                })
+                .collect(),
+        );
         let has_ts = !type_subst.is_empty();
         if has_ts {
             gctx.ctx.push_subst(type_subst.clone());
@@ -9230,7 +9255,7 @@ fn bound_is_untyped(gctx: &AstGenCtx, idx: NodeIdx) -> bool {
                 return false;
             }
             if gctx.comp_scope.lookup(&name).is_some() {
-                return true;
+                return comp_bound_type(gctx, idx).is_none();
             }
             lookup_bare_const(gctx, &name).is_some_and(|mc| mc.declared_type.is_none())
         }
@@ -9243,6 +9268,64 @@ fn bound_is_untyped(gctx: &AstGenCtx, idx: NodeIdx) -> bool {
         }
         _ => false,
     }
+}
+
+/// The declared type a for-range bound gets from a `comp` binding in it: a
+/// typed `comp const`/`comp var` local, or a typed module `comp const`.
+/// A comp value takes the type of wherever it is used, so without this a
+/// `comp const B: u32` end bound counted in whatever the loop guessed
+/// (u64), not in the u32 it was declared as. `None` when the bound names no
+/// typed comp binding. Arithmetic takes its left operand's type first.
+fn comp_bound_type(gctx: &AstGenCtx, idx: NodeIdx) -> Option<TypeIdx> {
+    let n = *gctx.ctx.node_store.get(idx);
+    match n.tag {
+        AstTag::Variable => {
+            let name = str_at(gctx, n.lhs);
+            if gctx.locals.contains_key(&name) {
+                return None;
+            }
+            // An explicit `comp const`/`comp var` knows its annotation.
+            if let Some(info) = lookup_comp_binding_info(gctx, &name) {
+                return (!info.declared.is_none()).then_some(info.declared);
+            }
+            // A `comp` parameter is typed by the signature.
+            if gctx.comp_scope.lookup(&name).is_some()
+                && let Some(&t) = gctx.comp_param_types.get(&name)
+            {
+                return is_int_type(gctx, t).then_some(t);
+            }
+            lookup_bare_const(gctx, &name)
+                .filter(|mc| mc.is_comp && !mc.declared_type.is_none())
+                .map(|mc| mc.declared_type)
+        }
+        AstTag::UnaryOp => comp_bound_type(gctx, NodeIdx::new(n.lhs)),
+        AstTag::BinaryOp if n.op <= jam_syntax::ast_flat::BinOp::Shr as u8 => {
+            use jam_syntax::ast_flat::BinOp;
+            let l = comp_bound_type(gctx, NodeIdx::new(n.lhs));
+            // A shift's result has the type of what is shifted; the amount
+            // (`1 << SH` with a u8 `SH`) says nothing about it.
+            if n.op == BinOp::Shl as u8 || n.op == BinOp::Shr as u8 {
+                return l;
+            }
+            let r = comp_bound_type(gctx, NodeIdx::new(n.rhs));
+            // Two typed operands meet at the wider one, whichever side it
+            // is on: `N + M` and `M + N` count in the same type.
+            match (l, r) {
+                (Some(a), Some(b)) => {
+                    let wa = gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, a)).a;
+                    let wb = gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, b)).a;
+                    Some(if wb > wa { b } else { a })
+                }
+                (a, b) => a.or(b),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ty` is an integer type once aliases are resolved.
+fn is_int_type(gctx: &AstGenCtx, ty: TypeIdx) -> bool {
+    !ty.is_none() && gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, ty)).kind == TypeKind::Int
 }
 
 /// Whether the exact constant `v` is representable in integer type `ty`.
@@ -9428,14 +9511,56 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     // Lowered first it would be its smallest fit (`0` -> u8), and the loop
     // would count in u8 whatever the end was: `0:(32 * 24)` computed 768 in
     // u8 and never ran, `0:n + 1` wrapped at 255 and never stopped.
+    // A typed comp binding in a bound gives that bound its declared type,
+    // whatever the other side would have lent it.
+    let start_comp_ty = comp_bound_type(gctx, start_idx);
+    let end_comp_ty = comp_bound_type(gctx, end_idx);
+    // The declared type is where a comp value starts, not a wall: a comp
+    // value takes the type of its use, so against a bound it cannot share a
+    // type with, it moves. `comp const LO: u8 = 5; for i in LO:1000` counts
+    // in u64, as it did before comp bounds were typed at all.
+    if let Some(t) = start_comp_ty {
+        let end_local_ty = start_hint;
+        start_hint = t;
+        if end_untyped {
+            // An untyped end the comp type cannot hold: count wide.
+            if let Some(v) = end_val
+                && !const_fits_type(gctx, v, t)
+            {
+                start_hint = wide(v < 0 || is_signed_int(gctx, t));
+            }
+        } else if !end_local_ty.is_none()
+            && is_signed_int(gctx, end_local_ty) != is_signed_int(gctx, t)
+        {
+            // A local end of the other signedness: take its type.
+            start_hint = end_local_ty;
+        }
+    }
     let typed_start = if start_untyped && start_hint.is_none() {
         None
     } else {
         Some(astgen_expr(gctx, start_idx, start_hint)?)
     };
-    let end_hint = match typed_start {
-        Some(r) => gctx.jfn.get_inst(r).ty,
-        None => wide(start_neg),
+    let end_hint = match (end_comp_ty, typed_start) {
+        (Some(t), Some(r)) => {
+            // Against a typed start of the other signedness the comp end
+            // takes the start's type; otherwise it keeps its own and the
+            // index widens to whichever is wider.
+            let st = gctx.jfn.get_inst(r).ty;
+            if is_signed_int(gctx, st) != is_signed_int(gctx, t) {
+                st
+            } else {
+                t
+            }
+        }
+        (Some(t), None) => match start_val {
+            // An untyped start the comp type cannot hold (`-5:HI`,
+            // `1000:HI` with a u8 `HI`): count wide.
+            Some(v) if !const_fits_type(gctx, v, t) => wide(v < 0 || is_signed_int(gctx, t)),
+            _ => t,
+        },
+        (None, Some(r)) => gctx.jfn.get_inst(r).ty,
+        (None, None) => wide(start_neg),
     };
     let mut end_ref = astgen_expr(gctx, end_idx, end_hint)?;
     reject_void_call_value(gctx, end_ref)?;
@@ -10034,6 +10159,7 @@ pub fn astgen_body_into(
         shadow_saves: Vec::new(),
         comp_scope: crate::comptime::ComptimeScope::new(),
         comp_bind_info: Vec::new(),
+        comp_param_types: ctx.current_comp_param_types(),
         runtime_cond_depth: 0,
         cast_hint: TypeIdx::NONE,
         const_anchor: None,

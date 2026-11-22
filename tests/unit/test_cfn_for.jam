@@ -1,0 +1,256 @@
+// `for`, `break` and `continue` in compile-time code. The comptime
+// interpreter had no case for any of them: a `for` statement fell through to
+// the expression-statement default and was skipped without a word (a `cfn`
+// that summed with `for` returned its initial value), and `break` /
+// `continue` were ignored, so `while (true) { ...; break; }` ran into the
+// iteration cap.
+
+const { assert } = import("test");
+
+cfn sumFor(n: u32) u32 {
+    var s: u32 = 0;
+    for i in 0:n {
+        s = s + i;
+    }
+    return s;
+}
+
+cfn sumWhile(n: u32) u32 {
+    var s: u32 = 0;
+    var i: u32 = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+cfn sumRange(lo: u32, hi: u32) u32 {
+    var s: u32 = 100;
+    for i in lo:hi {
+        s = s + i;
+    }
+    return s;
+}
+
+// Odd numbers below 8: `continue` skips the evens, `break` stops at 9.
+cfn sumOddBelowEight(n: u32) u32 {
+    var s: u32 = 0;
+    for i in 0:n {
+        if (i % 2 == 0) { continue; }
+        if (i > 7) { break; }
+        s = s + i;
+    }
+    return s;
+}
+
+cfn countToFive() u32 {
+    var i: u32 = 0;
+    while (true) {
+        i = i + 1;
+        if (i == 5) { break; }
+    }
+    return i;
+}
+
+cfn skipInWhile(n: u32) u32 {
+    var i: u32 = 0;
+    var kept: u32 = 0;
+    while (i < n) {
+        i = i + 1;
+        if (i % 3 == 0) { continue; }
+        kept = kept + 1;
+    }
+    return kept;
+}
+
+// The inner bound reads the outer index; `break` leaves only the inner loop.
+cfn triangle(n: u32) u32 {
+    var s: u32 = 0;
+    for i in 0:n {
+        for j in 0:n {
+            if (j > i) { break; }
+            s = s + 1;
+        }
+    }
+    return s;
+}
+
+cfn countByte(text: str, byte: u32) u32 {
+    var c: u32 = 0;
+    for b in text {
+        if (b == byte) { c = c + 1; }
+    }
+    return c;
+}
+
+cfn firstMultipleOfSeven(n: u32) u32 {
+    for i in 1:n {
+        if (i % 7 == 0) { return i; }
+    }
+    return 0;
+}
+
+// Bounds are read once, as at run time: growing `m` does not move the end.
+cfn boundsReadOnce(n: u32) u32 {
+    var m: u32 = n;
+    var c: u32 = 0;
+    for i in 0:m {
+        m = m + 1;
+        c = c + 1;
+    }
+    return c;
+}
+
+cfn emptyRange() u32 {
+    var c: u32 = 7;
+    for i in 5:5 {
+        c = c + 1;
+    }
+    for i in 9:2 {
+        c = c + 1;
+    }
+    return c;
+}
+
+// A long range is never built up front: this stops after ten steps.
+cfn tenOfFourBillion() u32 {
+    var c: u32 = 0;
+    for i in 0:4000000000 {
+        c = c + 1;
+        if (c == 10) { break; }
+    }
+    return c;
+}
+
+// The loop variable is scoped to the loop: the outer `i` is untouched.
+cfn loopVariableScope(n: u32) u32 {
+    var i: u32 = 50;
+    var c: u32 = 0;
+    for i in 0:n {
+        c = c + 1;
+    }
+    return i + c;
+}
+
+// Assigning to the index moves the loop, at compile time as at run time:
+// the step starts from whatever the body left there. Each pair below is the
+// same body as a `cfn` and as a `fn`.
+cfn skipAheadComp(n: u32) u32 {
+    var c: u32 = 0;
+    for i in 0:n {
+        i = i + 5;
+        c = c + 1;
+    }
+    return c;
+}
+
+fn skipAheadRun(n: u32) u32 {
+    var c: u32 = 0;
+    for i in 0:n {
+        i = i + 5;
+        c = c + 1;
+    }
+    return c;
+}
+
+cfn jumpThenContinueComp(n: u32) u32 {
+    var c: u32 = 0;
+    for i in 0:n {
+        c = c + 1;
+        if (i == 1) {
+            i = 6;
+            continue;
+        }
+    }
+    return c;
+}
+
+fn jumpThenContinueRun(n: u32) u32 {
+    var c: u32 = 0;
+    for i in 0:n {
+        c = c + 1;
+        if (i == 1) {
+            i = 6;
+            continue;
+        }
+    }
+    return c;
+}
+
+// A `break` that is never reached is not an error.
+cfn guardedBreak(n: u32) u32 {
+    while (n > 100) {
+        break;
+    }
+    return n;
+}
+
+// A cfn result is a compile-time constant: it can size an array.
+const TABLE_LEN = sumFor(5);
+
+tfn forSumsLikeWhile() {
+    assert(sumFor(5), 10);
+    assert(sumWhile(5), 10);
+    assert(sumFor(0), 0);
+    assert(sumRange(2, 5), 109);
+}
+
+tfn continueAndBreakInFor() {
+    assert(sumOddBelowEight(100), 16);
+}
+
+tfn breakAndContinueInWhile() {
+    assert(countToFive(), 5);
+    assert(skipInWhile(9), 6);
+}
+
+tfn nestedLoops() {
+    assert(triangle(4), 10);
+}
+
+tfn forEachOverString() {
+    assert(countByte("banana", 97), 3);
+    assert(countByte("banana", 122), 0);
+    assert(countByte("", 97), 0);
+}
+
+tfn returnFromInsideFor() {
+    assert(firstMultipleOfSeven(50), 7);
+    assert(firstMultipleOfSeven(5), 0);
+}
+
+tfn boundsAreReadOnce() {
+    assert(boundsReadOnce(4), 4);
+}
+
+tfn emptyAndInvertedRanges() {
+    assert(emptyRange(), 7);
+}
+
+tfn longRangeWithBreak() {
+    assert(tenOfFourBillion(), 10);
+}
+
+tfn loopVariableIsScoped() {
+    assert(loopVariableScope(3), 53);
+    assert(guardedBreak(5), 5);
+}
+
+tfn assigningTheIndexMovesTheLoop() {
+    assert(skipAheadComp(4), 1);
+    assert(skipAheadRun(4), 1);
+    assert(skipAheadComp(20), 4);
+    assert(skipAheadRun(20), 4);
+    assert(jumpThenContinueComp(10), 5);
+    assert(jumpThenContinueRun(10), 5);
+}
+
+tfn resultSizesAnArray() {
+    var table: [TABLE_LEN]u8 = [1; TABLE_LEN];
+    var sum: u32 = 0;
+    for v in table {
+        sum = sum + (v as u32);
+    }
+    assert(sum, 10);
+}

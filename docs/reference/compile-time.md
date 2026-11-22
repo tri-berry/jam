@@ -34,7 +34,9 @@ fn size() u32 {
 
 `cfn` is the second compile-time form. A top-level `cfn` runs its body at
 compile time and emits code into the caller (`std.fmt.print` is one; the
-format string is parsed during compilation). A `cfn` **method** is an
+format string is parsed during compilation). The body may use `var`, assignment,
+`if`, `while`, `for` (integer ranges, and byte walks over a string),
+`break`, `continue` and `return`. A `cfn` **method** is an
 ordinary runtime function that opts into compiler-synthesized call sites:
 `cfn drop` registers with automatic drop, `cfn clone` with `.clone()`,
 `cfn at`/`setAt`/`len` with `v[i]` indexing (on plain bindings and field

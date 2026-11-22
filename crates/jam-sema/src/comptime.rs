@@ -196,6 +196,10 @@ pub enum ExecResult {
     Continue,
     /// A `return` was hit; caller propagates upward.
     Returned,
+    /// A `break` was hit; the innermost loop stops.
+    Break,
+    /// A `continue` was hit; the innermost loop starts its next iteration.
+    NextIteration,
     /// A loop / recursive call exceeded the iteration cap.
     IterationCap,
     /// Unrecoverable failure (diagnostic already pushed).
@@ -270,6 +274,9 @@ pub struct ComptimeEvaluator<'a> {
     strings: &'a StringPool,
     #[allow(dead_code)] // reserved for type-aware folding
     types: &'a TypePool,
+    /// How many loops enclose the statement being executed, so a `break` or
+    /// `continue` with no loop around it is an error, not a silent stop.
+    loop_depth: std::cell::Cell<u32>,
 }
 
 impl<'a> ComptimeEvaluator<'a> {
@@ -282,6 +289,7 @@ impl<'a> ComptimeEvaluator<'a> {
             nodes,
             strings,
             types,
+            loop_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -843,14 +851,32 @@ impl<'a> ComptimeEvaluator<'a> {
                         ));
                         return ExecResult::IterationCap;
                     }
-                    scope.push();
-                    let r = self.exec_block(&body, scope, iter_counter, iter_cap, out_return, ctx);
-                    scope.pop();
-                    if r != ExecResult::Continue {
-                        return r;
+                    let r =
+                        self.exec_loop_body(&body, scope, iter_counter, iter_cap, out_return, ctx);
+                    match r {
+                        ExecResult::Continue | ExecResult::NextIteration => {}
+                        ExecResult::Break => break,
+                        _ => return r,
                     }
                 }
                 ExecResult::Continue
+            }
+            AstTag::ForNode => self.exec_for(&n, scope, iter_counter, iter_cap, out_return, ctx),
+            AstTag::Break | AstTag::Continue => {
+                let word = if n.tag == AstTag::Break {
+                    "break"
+                } else {
+                    "continue"
+                };
+                if self.loop_depth.get() == 0 {
+                    ctx.push_err(format!("comp `{word}` outside a loop"));
+                    return ExecResult::Error;
+                }
+                if n.tag == AstTag::Break {
+                    ExecResult::Break
+                } else {
+                    ExecResult::NextIteration
+                }
             }
             AstTag::Return => {
                 let val_idx = NodeIdx::new(n.lhs);
@@ -871,6 +897,164 @@ impl<'a> ComptimeEvaluator<'a> {
                 ExecResult::Continue
             }
         }
+    }
+
+    /// Execute a `for` loop. `for x in start:end` counts a half-open integer
+    /// range, both bounds read once, as the runtime loop does; `for x in v`
+    /// walks the bytes of a string (or the elements of an aggregate value). A `for`
+    /// statement used to fall through to the expression-statement default and
+    /// was skipped without a word, so a `cfn` that summed with `for` returned
+    /// its initial value.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_for(
+        &self,
+        n: &AstNode,
+        scope: &mut ComptimeScope,
+        iter_counter: &mut u32,
+        iter_cap: u32,
+        out_return: &mut ComptimeValue,
+        ctx: &mut CompCtx,
+    ) -> ExecResult {
+        // extra: [var, start, end, bodyCount, body..]; op 1 walks an
+        // iterable held in the `start` slot.
+        let extra = n.lhs;
+        let var = self.str_text(self.nodes.get_extra(ExtraIdx::new(extra)));
+        let start_idx = NodeIdx::new(self.nodes.get_extra(ExtraIdx::new(extra + 1)));
+        let end_idx = NodeIdx::new(self.nodes.get_extra(ExtraIdx::new(extra + 2)));
+        let body_count = self.nodes.get_extra(ExtraIdx::new(extra + 3));
+        let body: Vec<NodeIdx> = (0..body_count)
+            .map(|i| NodeIdx::new(self.nodes.get_extra(ExtraIdx::new(extra + 4 + i))))
+            .collect();
+
+        // What to walk: a list of elements, or a range kept as (first, count)
+        // so a long range costs nothing up front.
+        let mut elements: Vec<ComptimeValue> = Vec::new();
+        let mut range: Option<(i128, i128, u16, bool)> = None;
+        if n.op == 1 {
+            match self.eval(start_idx, scope, ctx) {
+                ComptimeValue::Str(s) => {
+                    elements = self
+                        .strings
+                        .get(s)
+                        .iter()
+                        .map(|&b| ComptimeValue::Int {
+                            bits: b as u64,
+                            width: 8,
+                            is_signed: false,
+                        })
+                        .collect();
+                }
+                ComptimeValue::Aggregate(fields) => elements = fields,
+                _ => {
+                    ctx.push_err(
+                        "comp `for x in v` needs a compile-time string or aggregate to walk",
+                    );
+                    return ExecResult::Error;
+                }
+            }
+        } else {
+            let start = self.eval(start_idx, scope, ctx);
+            let end = self.eval(end_idx, scope, ctx);
+            let (
+                ComptimeValue::Int {
+                    width: sw,
+                    is_signed: ss,
+                    ..
+                },
+                ComptimeValue::Int {
+                    width: ew,
+                    is_signed: es,
+                    ..
+                },
+            ) = (&start, &end)
+            else {
+                ctx.push_err("comp `for` bounds must fold to integers");
+                return ExecResult::Error;
+            };
+            // The index is as wide as the wider bound and signed if either
+            // is; a literal folds at 64 bits, so it never narrows the other.
+            let width = (*sw).max(*ew);
+            let is_signed = *ss || *es;
+            let exact = |v: &ComptimeValue, signed: bool| {
+                if signed {
+                    v.as_i64() as i128
+                } else {
+                    v.as_u64() as i128
+                }
+            };
+            let lo = exact(&start, *ss);
+            let hi = exact(&end, *es);
+            range = Some((lo, (hi - lo).max(0), width, is_signed));
+        }
+
+        // A range keeps its index in `cur`, like the runtime loop's slot: the
+        // body may assign to the loop variable, and the step starts from
+        // whatever it left there.
+        let mut cur: i128 = match range {
+            Some((lo, _, _, _)) => lo,
+            None => 0,
+        };
+        let end: i128 = match range {
+            Some((lo, count, _, _)) => lo + count,
+            None => elements.len() as i128,
+        };
+        while cur < end {
+            *iter_counter += 1;
+            if *iter_counter > iter_cap {
+                ctx.push_err(format!(
+                    "comp evaluation iteration cap ({iter_cap}) exceeded — possible infinite loop"
+                ));
+                return ExecResult::IterationCap;
+            }
+            let item = match range {
+                Some((_, _, width, is_signed)) => ComptimeValue::Int {
+                    bits: cur as i64 as u64,
+                    width,
+                    is_signed,
+                },
+                None => elements[cur as usize].clone(),
+            };
+            scope.push();
+            scope.bind(var.clone(), item);
+            let r = self.exec_loop_body(&body, scope, iter_counter, iter_cap, out_return, ctx);
+            if let (Some((_, _, _, is_signed)), Some(v)) = (range, scope.lookup(&var))
+                && v.is_int()
+            {
+                cur = if is_signed {
+                    v.as_i64() as i128
+                } else {
+                    v.as_u64() as i128
+                };
+            }
+            scope.pop();
+            cur += 1;
+            match r {
+                ExecResult::Continue | ExecResult::NextIteration => {}
+                ExecResult::Break => break,
+                _ => return r,
+            }
+        }
+        ExecResult::Continue
+    }
+
+    /// Run one iteration of a loop body in its own scope, counted as inside
+    /// a loop for `break`/`continue`.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_loop_body(
+        &self,
+        body: &[NodeIdx],
+        scope: &mut ComptimeScope,
+        iter_counter: &mut u32,
+        iter_cap: u32,
+        out_return: &mut ComptimeValue,
+        ctx: &mut CompCtx,
+    ) -> ExecResult {
+        self.loop_depth.set(self.loop_depth.get() + 1);
+        scope.push();
+        let r = self.exec_block(body, scope, iter_counter, iter_cap, out_return, ctx);
+        scope.pop();
+        self.loop_depth.set(self.loop_depth.get() - 1);
+        r
     }
 
     /// Execute a sequence of statements; returns the first non-`Continue` result.
