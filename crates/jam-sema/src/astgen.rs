@@ -438,6 +438,26 @@ fn drop_unowned_value(gctx: &mut AstGenCtx, value: JirRef, ty: TypeIdx) {
 /// (`makeThing();`) owns that result, so it drops it; the value used to be
 /// forgotten and its `drop` never ran.
 fn astgen_stmt(gctx: &mut AstGenCtx, stmt: NodeIdx) -> Result<(), String> {
+    // A statement after `return`, `break` or `continue` in the same block
+    // can never run. Lowering it appended instructions behind the block's
+    // terminator, which the JIR verifier reported as an internal error
+    // ("terminator Ret is not last in block"). It is lowered into a block
+    // of its own instead, one nothing branches to: the statement is still
+    // checked like any other code, and its instructions are simply dead.
+    if block_has_terminator(gctx) {
+        gctx.current_block = gctx.jfn.push_block("dead");
+        astgen_expr(gctx, stmt, TypeIdx::NONE)?;
+        if !block_has_terminator(gctx) {
+            emit(
+                gctx,
+                JirInst {
+                    tag: JirTag::Unreachable,
+                    ..Default::default()
+                },
+            );
+        }
+        return Ok(());
+    }
     let tag = gctx.ctx.node_store.get(stmt).tag;
     let r = astgen_expr(gctx, stmt, TypeIdx::NONE)?;
     // Any call form: a function or method call, an enum variant constructor
@@ -806,6 +826,19 @@ fn emit_enum_payload_drops(gctx: &mut AstGenCtx, ptr: JirRef, ty: TypeIdx) {
     let Some(variants) = gctx.ctx.enum_variants_by_name(&name) else {
         return;
     };
+    // Nothing to dispatch on when no payload needs dropping. This is not
+    // only a saving: an enum with no payloads at all is a bare tag byte, not
+    // a `{tag, payload}` pair, and the tag `FieldAddr` below would index
+    // into a scalar. LLVM crashed on that GEP when emitting the object, so
+    // `@dropInPlace` on such an enum (`Box(Color)`'s drop and `set`) took
+    // the compiler down.
+    if !variants.iter().any(|v| {
+        v.payload_types
+            .iter()
+            .any(|pt| gctx.ctx.type_needs_drop(*pt))
+    }) {
+        return;
+    }
     let u8_ptr = gctx.ctx.type_pool.intern_ptr_single(builtin::U8);
     let tag_ptr = emit(
         gctx,
@@ -7681,7 +7714,7 @@ fn astgen_match(gctx: &mut AstGenCtx, n: &AstNode, expected: TypeIdx) -> Result<
         for (s, &stmt) in body.iter().enumerate() {
             let is_tail = s + 1 == body.len();
             let divergent = stmt_diverges(gctx, stmt);
-            if is_tail && !peer.is_none() && !divergent {
+            if is_tail && !peer.is_none() && !divergent && !block_has_terminator(gctx) {
                 let val = astgen_expr(gctx, stmt, peer)?;
                 // `0 { v() }` with `v` returning nothing has no value to give
                 // the match (storing it used to crash LLVM).

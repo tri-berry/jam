@@ -735,7 +735,12 @@ impl<'ctx> CodegenContext<'ctx> {
         }
         .ok_or_else(|| format!("astgen: unknown generic `{callee}`"))?;
         if !generic.is_generic() {
-            return Err(format!("astgen: `{callee}` is not a generic"));
+            // `mk(x).method()` parses as a static method on the generic type
+            // `mk(x)`, which lands here with a plain function.
+            return Err(format!(
+                "`{callee}` is a function, not a generic type; a method cannot be called \
+                 directly on a call's result, so bind the result to a name first"
+            ));
         }
         // Intern the qualified callee name at lookup time — keeps later
         // StringIdxs aligned.

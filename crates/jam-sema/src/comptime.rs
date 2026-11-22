@@ -206,6 +206,46 @@ pub enum ExecResult {
     Error,
 }
 
+/// Fold `a op b` for two 64-bit operands read as signed. Used where an
+/// unsigned and a signed operand meet: unlike same-sign arithmetic, which
+/// wraps the way the runtime does, there is no runtime type this models, so
+/// a result that does not fit i64 (or a shift by a negative or oversized
+/// count) does not fold rather than wrapping to a wrong value.
+fn fold_signed_i64(op: BinOp, a: i64, b: i64) -> ComptimeValue {
+    let int = |v: Option<i64>| match v {
+        Some(v) => ComptimeValue::Int {
+            bits: v as u64,
+            width: 64,
+            is_signed: true,
+        },
+        None => ComptimeValue::None,
+    };
+    let shift = u32::try_from(b).ok().filter(|&c| c < 64);
+    match op {
+        BinOp::Add => int(a.checked_add(b)),
+        BinOp::Sub => int(a.checked_sub(b)),
+        BinOp::Mul => int(a.checked_mul(b)),
+        BinOp::Div => int(a.checked_div(b)),
+        BinOp::Mod => int(a.checked_rem(b)),
+        BinOp::BitAnd => int(Some(a & b)),
+        BinOp::BitOr => int(Some(a | b)),
+        BinOp::BitXor => int(Some(a ^ b)),
+        BinOp::Shl => int(shift.and_then(|c| {
+            let v = a.wrapping_shl(c);
+            // Only when no bits were shifted out.
+            (v.wrapping_shr(c) == a).then_some(v)
+        })),
+        BinOp::Shr => int(shift.map(|c| a >> c)),
+        BinOp::Eq => ComptimeValue::Bool(a == b),
+        BinOp::Ne => ComptimeValue::Bool(a != b),
+        BinOp::Lt => ComptimeValue::Bool(a < b),
+        BinOp::Le => ComptimeValue::Bool(a <= b),
+        BinOp::Gt => ComptimeValue::Bool(a > b),
+        BinOp::Ge => ComptimeValue::Bool(a >= b),
+        _ => ComptimeValue::None,
+    }
+}
+
 /// Sink for `@`-emit intrinsics inside a `cfn` body.
 pub trait CompEmitter {
     fn handle_at_call(
@@ -487,6 +527,19 @@ impl<'a> ComptimeEvaluator<'a> {
             let (a, b) = (*a, *b);
             let (mut lw, mut rw) = (*lw0, *rw0);
             let (ls, rs) = (*ls, *rs);
+            // An untyped integer folds at 64 bits, unsigned unless negative,
+            // so `x + 1` with a negative `x` met one operand of each sign and
+            // did not fold: a cfn given a negative argument could not even
+            // add to it. Two 64-bit operands of different signs are computed
+            // as signed, provided the unsigned one fits. Same-sign arithmetic
+            // is untouched: unsigned values still wrap as at run time (the
+            // folder cannot tell an untyped 3 from a u64 3).
+            if ls != rs && lw == 64 && rw == 64 {
+                let unsigned_operand = if ls { b } else { a };
+                if unsigned_operand <= i64::MAX as u64 {
+                    return fold_signed_i64(op, a as i64, b as i64);
+                }
+            }
             let is_comparison = matches!(
                 op,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -1262,10 +1315,47 @@ mod tests {
     }
 
     #[test]
-    fn mixed_signedness_arithmetic_is_none() {
-        // unsigned + signed (different signedness) => None for arithmetic.
+    fn mixed_signedness_untyped_arithmetic_is_signed() {
+        // 5 + -6: two untyped (64-bit) operands of different signs compute
+        // as signed. This used to be None, so a cfn given a negative
+        // argument could not add to it.
         let mut s = NodeStore::new();
         let (a, b) = (num(&mut s, 5, false), num(&mut s, 6, true));
+        let add = binop(&mut s, BinOp::Add, a, b);
+        let v = eval1(&s, add);
+        assert_eq!(
+            v,
+            ComptimeValue::Int {
+                bits: (-1i64) as u64,
+                width: 64,
+                is_signed: true
+            }
+        );
+        // ...and compare as signed.
+        let lt = binop(&mut s, BinOp::Lt, b, a);
+        assert_eq!(eval1(&s, lt), ComptimeValue::Bool(true));
+    }
+
+    #[test]
+    fn mixed_signedness_overflow_is_none() {
+        // i64::MAX - -1 does not fit i64: no fold, rather than a wrap to
+        // i64::MIN. Likewise a shift by a negative count.
+        let mut s = NodeStore::new();
+        let (a, b) = (num(&mut s, i64::MAX as u64, false), num(&mut s, 1, true));
+        let sub = binop(&mut s, BinOp::Sub, a, b);
+        assert!(eval1(&s, sub).is_none());
+        let mul = binop(&mut s, BinOp::Mul, a, b);
+        assert_eq!(eval1(&s, mul).as_i64(), -i64::MAX);
+        let eight = num(&mut s, 8, false);
+        let shr = binop(&mut s, BinOp::Shr, eight, b);
+        assert!(eval1(&s, shr).is_none());
+    }
+
+    #[test]
+    fn mixed_signedness_with_a_huge_unsigned_is_none() {
+        // An unsigned operand past i64::MAX has no signed reading.
+        let mut s = NodeStore::new();
+        let (a, b) = (num(&mut s, u64::MAX, false), num(&mut s, 6, true));
         let add = binop(&mut s, BinOp::Add, a, b);
         assert!(eval1(&s, add).is_none());
     }

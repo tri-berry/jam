@@ -1,0 +1,77 @@
+// `Vec.appendSlice` takes a borrowed slice, so it must clone each element
+// in: the vector owns independent values and the slice's storage keeps its
+// own. It used to copy the elements bitwise, which gave every drop-bearing
+// element two owners, and both dropped it.
+
+const { assert } = import("test");
+const { Vec } = import("std/collections");
+
+const Tracked = struct {
+    value: u32,
+    dropSink: *mut u32,
+    cloneSink: *mut u32,
+
+    cfn drop(self: mut Tracked) {
+        var p: *mut u32 = self.dropSink;
+        p.* = p.* + 1;
+    }
+
+    cfn clone(self: Tracked) Tracked {
+        var p: *mut u32 = self.cloneSink;
+        p.* = p.* + 1;
+        return Tracked { value: self.value, dropSink: self.dropSink, cloneSink: self.cloneSink };
+    }
+};
+
+fn appendTwo(drops: *mut u32, clones: *mut u32) u32 {
+    var src: [2]Tracked = [
+        Tracked { value: 3, dropSink: drops, cloneSink: clones },
+        Tracked { value: 4, dropSink: drops, cloneSink: clones },
+    ];
+    var v: Vec(Tracked) = Vec(Tracked).empty();
+    v.appendSlice(src[0..2]);
+    return v.len();
+}
+
+// Two originals and two clones: four values, each dropped once.
+tfn dropBearingElementsAreCloned() {
+    var drops: u32 = 0;
+    var clones: u32 = 0;
+    assert(appendTwo(&drops, &clones), 2);
+    assert(clones, 2);
+    assert(drops, 4);
+}
+
+fn appendTwice(drops: *mut u32, clones: *mut u32) u32 {
+    var src: [1]Tracked = [Tracked { value: 9, dropSink: drops, cloneSink: clones }];
+    var v: Vec(Tracked) = Vec(Tracked).empty();
+    v.appendSlice(src[0..1]);
+    v.appendSlice(src[0..1]);
+    v.appendSlice(src[0..0]);
+    return v.len();
+}
+
+tfn appendingTheSameSliceTwice() {
+    var drops: u32 = 0;
+    var clones: u32 = 0;
+    assert(appendTwice(&drops, &clones), 2);
+    assert(clones, 2);
+    assert(drops, 3);
+}
+
+// Plain elements are still a straight copy.
+tfn plainElements() {
+    var v: Vec(u8) = Vec(u8).empty();
+    v.appendSlice("hello");
+    v.appendSlice(", jam");
+    assert(v.len(), 10);
+    assert(v[0], 104);
+    assert(v[9], 109);
+    var nums: [3]u32 = [7, 8, 9];
+    var w: Vec(u32) = Vec(u32).empty();
+    w.push(1);
+    w.appendSlice(nums[1..3]);
+    assert(w.len(), 3);
+    assert(w[1], 8);
+    assert(w[2], 9);
+}

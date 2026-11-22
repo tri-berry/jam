@@ -1,0 +1,113 @@
+// Negative numbers in compile-time code. An untyped integer folds at 64
+// bits, unsigned unless negative, so `x + 1` with a negative `x` had one
+// operand of each sign and did not fold: a cfn given a negative argument
+// "failed to evaluate at compile time" as soon as it did arithmetic.
+
+const { assert } = import("test");
+
+cfn addOne(x: i32) i32 { return x + 1; }
+cfn scale(x: i32, by: i32) i32 { return x * by; }
+cfn isNegative(x: i32) bool { return x < 0; }
+cfn distance(a: i32, b: i32) i32 {
+    if (a > b) { return a - b; }
+    return b - a;
+}
+
+// A signed compile-time range.
+cfn sumRange(lo: i32, hi: i32) i32 {
+    var s: i32 = 0;
+    for i in lo:hi {
+        s = s + i;
+    }
+    return s;
+}
+
+// Climbs from a negative start through zero.
+cfn stepsUpTo(from: i32, to: i32) i32 {
+    var steps: i32 = 0;
+    var v: i32 = from;
+    while (v < to) {
+        v = v + 1;
+        steps = steps + 1;
+    }
+    return steps;
+}
+
+// Unsigned compile-time arithmetic still wraps as it does at run time: a
+// compile-time value does not carry its declared type, so `0 - 1` has to
+// stay the all-ones value these idioms rely on.
+comp const ALL_ONES: u64 = 0 - 1;
+comp const PAGE: u64 = 4096;
+comp const PAGE_MASK: u64 = 0 - PAGE;
+comp const TOP_NIBBLE: u64 = (0 - 1) >> 60;
+comp const SMALL: u64 = 3;
+
+cfn maxU64() u64 { return 0 - 1; }
+cfn decrement(x: u64) u64 { return x - 1; }
+cfn isMax(x: u64) bool { return x == 0 - 1; }
+cfn wrapsBelowZero(a: u64, b: u64) bool { return a - b > 5; }
+
+fn pickCompBranch() u32 {
+    comp if (SMALL - 5 > 10) {
+        return 1;
+    } else {
+        return 2;
+    }
+}
+
+fn pickRuntimeBranch(a: u64) u32 {
+    if (a - 5 > 10) {
+        return 1;
+    }
+    return 2;
+}
+
+tfn negativeArgument() {
+    assert(addOne(-3), -2);
+    assert(addOne(-1), 0);
+    assert(addOne(4), 5);
+}
+
+tfn mixedSignArithmetic() {
+    assert(scale(-3, 4), -12);
+    assert(scale(-3, -4), 12);
+    assert(distance(-5, 2), 7);
+    assert(distance(2, -5), 7);
+}
+
+tfn mixedSignComparison() {
+    assert(isNegative(-1) as u8, 1);
+    assert(isNegative(0) as u8, 0);
+    assert(isNegative(7) as u8, 0);
+}
+
+tfn signedRangeAndLoop() {
+    assert(sumRange(-3, 3), -3);
+    assert(sumRange(-2, 5), 7);
+    assert(stepsUpTo(-2, 3), 5);
+    assert(stepsUpTo(-4, -1), 3);
+}
+
+tfn unsignedArithmeticStillWraps() {
+    const max: u64 = 18446744073709551615;
+    var allOnes: u64 = ALL_ONES;
+    assert((allOnes == max) as u8, 1);
+    var fromCfn: u64 = maxU64();
+    assert((fromCfn == max) as u8, 1);
+    var below: u64 = decrement(0);
+    assert((below == max) as u8, 1);
+    assert(isMax(18446744073709551615) as u8, 1);
+    assert(wrapsBelowZero(3, 5) as u8, 1);
+    var nibble: u64 = TOP_NIBBLE;
+    assert(nibble as u32, 15);
+    var x: u64 = 5000;
+    var mask: u64 = PAGE_MASK;
+    assert((x & mask) as u32, 4096);
+}
+
+// A typed unsigned comp value below zero takes the same branch as the
+// runtime computation it stands for.
+tfn compIfMatchesRuntimeOnUnsignedWrap() {
+    assert(pickCompBranch(), 1);
+    assert(pickRuntimeBranch(3), 1);
+}

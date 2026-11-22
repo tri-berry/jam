@@ -1,0 +1,14 @@
+// The same after `break`: the dead statement is still type-checked.
+// expect-error: type mismatch in `s`
+
+fn f(x: u32) u32 {
+    while (x > 100) {
+        break;
+        var s: bool = x;
+    }
+    return x;
+}
+
+fn main() u8 {
+    return f(0) as u8;
+}

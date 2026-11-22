@@ -1,0 +1,13 @@
+// Code after `return` never runs, but it is still code: an error in it is
+// reported, not hidden.
+// expect-error: unknown function `undefinedFn`
+
+fn f(x: u32) u32 {
+    return x;
+    undefinedFn(3);
+    return 0;
+}
+
+fn main() u8 {
+    return f(0) as u8;
+}

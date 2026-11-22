@@ -196,12 +196,17 @@ pub fn Vec(T: type) type {
         // vectorize the loop for primitive element types. The
         // input is `[]T`, so a string literal slices into a
         // Vec(u8) and a `[N]T` array decays in the same call.
+        // Append a copy of every element of `other`. The slice is only
+        // borrowed, so each element is CLONED in: the vector owns
+        // independent values and the slice's storage keeps its own. A
+        // bitwise copy gave a drop-bearing element two owners, and both
+        // dropped it. For plain T the clone is the value itself.
         fn appendSlice(self: mut Self, other: []T) {
             var n: u32 = other.len as u32;
             self.reserve(n);
             var i: u32 = 0;
             while (i < n) {
-                self.ptr[self.length + i] = other.ptr[i];
+                self.ptr[self.length + i] = other[i].clone();
                 i = i + 1;
             }
             self.length = self.length + n;

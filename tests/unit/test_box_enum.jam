@@ -1,0 +1,73 @@
+// `Box` of an enum. A payload-less enum is a bare tag byte, but the drop
+// glue indexed into it as if it were a `{tag, payload}` pair, and LLVM
+// crashed on that when emitting the object: `Box(Color).init(...)` took the
+// compiler down, since `Box`'s `drop` and `set` call `@dropInPlace`.
+
+const { assert } = import("test");
+const { Box } = import("std/box");
+
+const Color = enum { Red, Green, Blue };
+
+// Payloads, but none that needs dropping.
+const Shape = enum { Dot, Circle(u32), Rect(u32, u32) };
+
+const Tick = struct {
+    sink: *mut u32,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+// A payload that does need dropping, beside ones that do not.
+const Slot = enum { Empty, Full(Tick), Count(u32) };
+
+fn area(s: Shape) u32 {
+    match (s) {
+        Shape.Dot { return 0; }
+        Shape.Circle(r) { return r * r * 3; }
+        Shape.Rect(w, h) { return w * h; }
+        _ { return 99; }
+    }
+    return 98;
+}
+
+tfn boxOfPayloadLessEnum() {
+    var b: Box(Color) = Box(Color).init(Color.Green);
+    assert(b.get() as u8, 1);
+    b.set(Color.Blue);
+    assert(b.get() as u8, 2);
+}
+
+tfn boxOfEnumWithPlainPayloads() {
+    var b: Box(Shape) = Box(Shape).init(Shape.Rect(3, 4));
+    assert(area(b.get()), 12);
+    b.set(Shape.Circle(2));
+    assert(area(b.get()), 12);
+    b.set(Shape.Dot);
+    assert(area(b.get()), 0);
+}
+
+fn fillAndReplace(sink: *mut u32) {
+    var b: Box(Slot) = Box(Slot).init(Slot.Full(Tick { sink: sink }));
+    b.set(Slot.Count(7));
+    b.set(Slot.Full(Tick { sink: sink }));
+}
+
+// The payload drops when it is overwritten and when the box goes away.
+tfn boxOfEnumWithADropBearingPayload() {
+    var drops: u32 = 0;
+    fillAndReplace(&drops);
+    assert(drops, 2);
+}
+
+fn dropInPlaceOnTag() u8 {
+    var c: Color = Color.Blue;
+    @dropInPlace(&c);
+    return c as u8;
+}
+
+tfn dropInPlaceOnAPayloadLessEnumIsANoOp() {
+    assert(dropInPlaceOnTag(), 2);
+}

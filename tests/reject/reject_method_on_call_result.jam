@@ -1,0 +1,17 @@
+// `make(x).method()` parses as a static method on a generic type `make(x)`.
+// With a plain function there, the error used to read "`make` is not a
+// generic", which says nothing about what to do.
+// expect-error: `make` is a function, not a generic type
+
+const Counter = struct {
+    n: u32,
+
+    fn count(self: Counter) u32 { return self.n; }
+};
+
+fn make(n: u32) Counter { return Counter { n: n }; }
+
+fn main() u8 {
+    var seed: u32 = 3;
+    return make(seed).count() as u8;
+}
