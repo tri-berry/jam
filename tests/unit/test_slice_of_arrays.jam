@@ -1,0 +1,103 @@
+// Slices and many-item pointers whose ELEMENT is an array. Indexing one as
+// an lvalue stepped into the first element instead of over whole elements:
+// `s[1]` landed on byte 1 of `s[0]`. So `s[1].clone()` of [[1,2],[3,4]] read
+// [2,3], writes through `s[i]` hit the wrong bytes, and a `Vec` of arrays
+// stored its elements overlapping.
+
+const { assert } = import("test");
+const { Vec } = import("std/collections");
+
+const Pair = struct { a: [2]u8, tag: u8 };
+
+fn cloneSecondAndThird(s: [][2]u8) u32 {
+    var g: [2]u8 = s[1].clone();
+    var h: [2]u8 = s[2].clone();
+    return (g[0] as u32) * 1000 + (g[1] as u32) * 100 + (h[0] as u32) * 10 + (h[1] as u32);
+}
+
+fn setElement(s: mut [][2]u8, i: u64, x: u8, y: u8) {
+    s[i] = [x, y];
+}
+
+fn sumAll(s: [][3]u16) u32 {
+    var t: u32 = 0;
+    for i in 0:s.len {
+        var row: [3]u16 = s[i].clone();
+        t = t + (row[0] as u32) + (row[1] as u32) + (row[2] as u32);
+    }
+    return t;
+}
+
+tfn cloneElementOfASliceOfArrays() {
+    var a: [3][2]u8 = [[1, 2], [3, 4], [5, 6]];
+    assert(cloneSecondAndThird(a[0..3]), 3456);
+    var wide: [4][3]u16 = [[1, 2, 3], [10, 20, 30], [100, 200, 300], [1000, 2000, 3000]];
+    assert(sumAll(wide[0..4]), 6666);
+    assert(sumAll(wide[1..3]), 660);
+}
+
+tfn writeElementOfASliceOfArrays() {
+    var a: [3][2]u8 = [[1, 2], [3, 4], [5, 6]];
+    setElement(a[0..3], 1, 9, 8);
+    assert(a[0][0], 1);
+    assert(a[0][1], 2);
+    assert(a[1][0], 9);
+    assert(a[1][1], 8);
+    assert(a[2][0], 5);
+    assert(a[2][1], 6);
+}
+
+tfn manyPointerToArrays() {
+    var a: [3][2]u8 = [[1, 2], [3, 4], [5, 6]];
+    var p: *mut[] [2]u8 = &a[0];
+    p[2] = [7, 7];
+    var second: [2]u8 = p[1].clone();
+    assert(second[0], 3);
+    assert(second[1], 4);
+    assert(a[2][0], 7);
+    assert(a[1][1], 4);
+}
+
+tfn vecOfArrays() {
+    var v: Vec([2]u8) = Vec([2]u8).empty();
+    v.push([1, 2]);
+    v.push([3, 4]);
+    v.push([5, 6]);
+    assert(v.len(), 3);
+    var first: [2]u8 = v[0];
+    var second: [2]u8 = v[1];
+    var third: [2]u8 = v[2];
+    assert(first[0], 1);
+    assert(first[1], 2);
+    assert(second[0], 3);
+    assert(second[1], 4);
+    assert(third[0], 5);
+    assert(third[1], 6);
+    v[1] = [9, 9];
+    var again: [2]u8 = v[1];
+    assert(again[0], 9);
+    var last: [2]u8 = v[2];
+    assert(last[0], 5);
+}
+
+tfn vecOfArraysAppendSlice() {
+    var a: [3][2]u8 = [[1, 2], [3, 4], [5, 6]];
+    var v: Vec([2]u8) = Vec([2]u8).empty();
+    v.appendSlice(a[0..3]);
+    var second: [2]u8 = v[1];
+    var third: [2]u8 = v[2];
+    assert(second[0], 3);
+    assert(second[1], 4);
+    assert(third[0], 5);
+    assert(third[1], 6);
+}
+
+// A struct that merely contains an array was never affected.
+tfn sliceOfStructsWithArrayFields() {
+    var ps: [2]Pair = [Pair { a: [1, 2], tag: 7 }, Pair { a: [3, 4], tag: 8 }];
+    var s: []Pair = ps[0..2];
+    var q: Pair = s[1].clone();
+    assert(q.a[0], 3);
+    assert(q.a[1], 4);
+    assert(q.tag, 8);
+}

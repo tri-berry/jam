@@ -20,7 +20,9 @@ use std::collections::HashMap;
 use float128::quad_to_target_as_double;
 use jam_core::diag::{Diagnostics, SrcLoc};
 use jam_core::index::{ExtraIdx, NodeIdx, StringIdx, TypeIdx};
-use jam_syntax::ast_flat::{AstNode, AstTag, BinOp, NodeStore, StringPool, TypePool, UnaryOp};
+use jam_syntax::ast_flat::{
+    AstNode, AstTag, BinOp, NodeStore, StringPool, TypeKind, TypePool, UnaryOp,
+};
 
 use crate::target::Os;
 
@@ -206,42 +208,213 @@ pub enum ExecResult {
     Error,
 }
 
-/// Fold `a op b` for two 64-bit operands read as signed. Used where an
-/// unsigned and a signed operand meet: unlike same-sign arithmetic, which
-/// wraps the way the runtime does, there is no runtime type this models, so
-/// a result that does not fit i64 (or a shift by a negative or oversized
-/// count) does not fold rather than wrapping to a wrong value.
-fn fold_signed_i64(op: BinOp, a: i64, b: i64) -> ComptimeValue {
-    let int = |v: Option<i64>| match v {
-        Some(v) => ComptimeValue::Int {
-            bits: v as u64,
-            width: 64,
-            is_signed: true,
-        },
-        None => ComptimeValue::None,
+/// The canonical 64-bit pattern of a `width`-bit integer: truncated to its
+/// width, then sign-extended when signed. Every typed result goes through
+/// this, so a `u8` wraps at 8 bits and two values of one type compare by
+/// their bits.
+fn norm_int(bits: u64, width: u16, is_signed: bool) -> u64 {
+    if width >= 64 {
+        return bits;
+    }
+    let mask = (1u64 << width) - 1;
+    let low = bits & mask;
+    if is_signed && (low >> (width - 1)) & 1 == 1 {
+        low | !mask
+    } else {
+        low
+    }
+}
+
+/// `u8`, `i32`, ...
+fn int_type_name(width: u16, is_signed: bool) -> String {
+    format!("{}{width}", if is_signed { "i" } else { "u" })
+}
+
+impl ComptimeValue {
+    /// The mathematical value of an integer.
+    fn exact_int(&self) -> Option<i128> {
+        match *self {
+            ComptimeValue::Int { is_signed, .. } => Some(if is_signed {
+                self.as_i64() as i128
+            } else {
+                self.as_u64() as i128
+            }),
+            _ => None,
+        }
+    }
+
+    /// This integer as a `width`-bit value of the given signedness, when it
+    /// fits there exactly. `None` for a non-integer or a value out of range.
+    pub fn coerce_int(&self, width: u16, is_signed: bool) -> Option<ComptimeValue> {
+        let v = self.exact_int()?;
+        let (min, max) = if is_signed {
+            (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1)
+        } else {
+            (0, (1i128 << width) - 1)
+        };
+        (v >= min && v <= max).then_some(ComptimeValue::Int {
+            bits: norm_int(v as i64 as u64, width, is_signed),
+            width,
+            is_signed,
+        })
+    }
+
+    /// This integer as stored into a variable of the given integer type:
+    /// the low bits, read with the variable's signedness. That is where
+    /// narrow arithmetic wraps (`v = v + 100` on a `u8`), and it keeps a
+    /// `u64` unsigned and an `i64` signed whatever was computed for it.
+    fn stored_as(&self, width: u16, is_signed: bool) -> ComptimeValue {
+        self.cast_int(width, is_signed)
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// `as` between integer types: keep the low bits, reinterpret.
+    fn cast_int(&self, width: u16, is_signed: bool) -> Option<ComptimeValue> {
+        let bits = match *self {
+            ComptimeValue::Int { is_signed: s, .. } => {
+                if s {
+                    self.as_i64() as u64
+                } else {
+                    self.as_u64()
+                }
+            }
+            ComptimeValue::Bool(b) => b as u64,
+            _ => return None,
+        };
+        Some(ComptimeValue::Int {
+            bits: norm_int(bits, width, is_signed),
+            width,
+            is_signed,
+        })
+    }
+}
+
+/// `(width, signed)` of a builtin integer type; `None` for anything else
+/// (aliases and type parameters are left alone).
+fn declared_int(types: &TypePool, ty: TypeIdx) -> Option<(u16, bool)> {
+    if ty.is_none() {
+        return None;
+    }
+    let k = types.get(ty);
+    (k.kind == TypeKind::Int).then_some((k.a as u16, k.b != 0))
+}
+
+/// Give a compile-time value the declared type `ty` of the parameter or
+/// variable it is bound to. Only builtin integer types are applied; any
+/// other declaration leaves the value as it is. An integer that does not fit
+/// its declared type is an error, described in the `Err`.
+///
+/// A value used to keep whatever shape it folded with (64 bits, unsigned
+/// unless negative) however it was declared, so an `i32` holding 2 was
+/// unsigned and `v - 3` wrapped to 2^64 - 1, and a `u8` never wrapped at
+/// 8 bits.
+pub fn apply_declared_type(
+    types: &TypePool,
+    v: ComptimeValue,
+    ty: TypeIdx,
+) -> Result<ComptimeValue, String> {
+    if !v.is_int() {
+        return Ok(v);
+    }
+    let Some((width, is_signed)) = declared_int(types, ty) else {
+        return Ok(v);
     };
-    let shift = u32::try_from(b).ok().filter(|&c| c < 64);
+    v.coerce_int(width, is_signed).ok_or_else(|| {
+        format!(
+            "value {} does not fit `{}`",
+            v.exact_int().unwrap_or(0),
+            int_type_name(width, is_signed)
+        )
+    })
+}
+
+/// Bind an argument to a parameter of declared type `ty`. A literal written
+/// at the call must fit the parameter, as at run time (`f(300)` into a `u8`
+/// is an error). A computed argument is stored the way an assignment stores
+/// it: `g(a - 1)` with a `u32` 0 passes 4294967295, as the same call does at
+/// run time, not the 64-bit wrap of the subtraction.
+pub fn bind_argument(
+    types: &TypePool,
+    v: ComptimeValue,
+    ty: TypeIdx,
+    plain_literal: bool,
+) -> Result<ComptimeValue, String> {
+    if plain_literal {
+        return apply_declared_type(types, v, ty);
+    }
+    Ok(match declared_int(types, ty) {
+        Some((width, is_signed)) if v.is_int() => v.stored_as(width, is_signed),
+        _ => v,
+    })
+}
+
+/// Whether `idx` is a number literal, possibly negated.
+pub fn is_plain_literal(nodes: &NodeStore, idx: NodeIdx) -> bool {
+    let n = *nodes.get(idx);
+    n.tag == AstTag::NumberLit
+        || (n.tag == AstTag::UnaryOp && nodes.get(NodeIdx::new(n.lhs)).tag == AstTag::NumberLit)
+}
+
+/// Fold `a op b` for two 64-bit operands of different signedness, each
+/// given as `(bits, is_signed)`.
+///
+/// Neither operand's sign can be trusted to be a type: the unsigned one may
+/// be a literal, the signed one an `i32` that merely happens to be signed.
+/// So the result is computed exactly and takes the sign its VALUE needs: a
+/// result that fits `i64` is signed (`2 - 5` is -3), one in 2^63..2^64 is
+/// unsigned (`1 << 63` with an `i32` count, a `u64` times a small `i32`),
+/// and one outside both wraps to 64 bits like any other arithmetic here.
+/// A shift by a negative count, or a division by zero, does not fold.
+fn fold_mixed_sign(op: BinOp, l: (u64, bool), r: (u64, bool)) -> ComptimeValue {
+    let exact = |(bits, signed): (u64, bool)| -> i128 {
+        if signed {
+            bits as i64 as i128
+        } else {
+            bits as i128
+        }
+    };
+    let (x, y) = (exact(l), exact(r));
+    let result = |v: i128| {
+        let (bits, is_signed) = if v >= i64::MIN as i128 && v <= i64::MAX as i128 {
+            (v as i64 as u64, true)
+        } else if v >= 0 && v <= u64::MAX as i128 {
+            (v as u64, false)
+        } else {
+            (v as u64, true)
+        };
+        ComptimeValue::Int {
+            bits,
+            width: 64,
+            is_signed,
+        }
+    };
+    // Bit patterns: unsigned if either operand needs all 64 bits unsigned.
+    let pattern = |bits: u64| {
+        let unsigned = (!l.1 && l.0 > i64::MAX as u64) || (!r.1 && r.0 > i64::MAX as u64);
+        ComptimeValue::Int {
+            bits,
+            width: 64,
+            is_signed: !unsigned,
+        }
+    };
     match op {
-        BinOp::Add => int(a.checked_add(b)),
-        BinOp::Sub => int(a.checked_sub(b)),
-        BinOp::Mul => int(a.checked_mul(b)),
-        BinOp::Div => int(a.checked_div(b)),
-        BinOp::Mod => int(a.checked_rem(b)),
-        BinOp::BitAnd => int(Some(a & b)),
-        BinOp::BitOr => int(Some(a | b)),
-        BinOp::BitXor => int(Some(a ^ b)),
-        BinOp::Shl => int(shift.and_then(|c| {
-            let v = a.wrapping_shl(c);
-            // Only when no bits were shifted out.
-            (v.wrapping_shr(c) == a).then_some(v)
-        })),
-        BinOp::Shr => int(shift.map(|c| a >> c)),
-        BinOp::Eq => ComptimeValue::Bool(a == b),
-        BinOp::Ne => ComptimeValue::Bool(a != b),
-        BinOp::Lt => ComptimeValue::Bool(a < b),
-        BinOp::Le => ComptimeValue::Bool(a <= b),
-        BinOp::Gt => ComptimeValue::Bool(a > b),
-        BinOp::Ge => ComptimeValue::Bool(a >= b),
+        BinOp::Add => result(x + y),
+        BinOp::Sub => result(x - y),
+        BinOp::Mul => result(x.wrapping_mul(y)),
+        BinOp::Div if y != 0 => result(x / y),
+        BinOp::Mod if y != 0 => result(x % y),
+        BinOp::BitAnd => pattern(l.0 & r.0),
+        BinOp::BitOr => pattern(l.0 | r.0),
+        BinOp::BitXor => pattern(l.0 ^ r.0),
+        // The count wraps at 64 like every other shift here.
+        BinOp::Shl if y >= 0 => result(x << (y as u32 & 63)),
+        BinOp::Shr if y >= 0 => result(x >> (y as u32 & 63)),
+        BinOp::Eq => ComptimeValue::Bool(x == y),
+        BinOp::Ne => ComptimeValue::Bool(x != y),
+        BinOp::Lt => ComptimeValue::Bool(x < y),
+        BinOp::Le => ComptimeValue::Bool(x <= y),
+        BinOp::Gt => ComptimeValue::Bool(x > y),
+        BinOp::Ge => ComptimeValue::Bool(x >= y),
         _ => ComptimeValue::None,
     }
 }
@@ -312,8 +485,10 @@ pub const DEFAULT_ITER_CAP: u32 = 10_000;
 pub struct ComptimeEvaluator<'a> {
     nodes: &'a NodeStore,
     strings: &'a StringPool,
-    #[allow(dead_code)] // reserved for type-aware folding
     types: &'a TypePool,
+    /// The declared return type of the function whose body is being run, so
+    /// `return` gives the result that type (`NONE` when there is none).
+    return_type: TypeIdx,
     /// How many loops enclose the statement being executed, so a `break` or
     /// `continue` with no loop around it is an error, not a silent stop.
     loop_depth: std::cell::Cell<u32>,
@@ -329,8 +504,15 @@ impl<'a> ComptimeEvaluator<'a> {
             nodes,
             strings,
             types,
+            return_type: TypeIdx::NONE,
             loop_depth: std::cell::Cell::new(0),
         }
+    }
+
+    /// The same evaluator, running a function body that returns `ty`.
+    pub fn returning(mut self, ty: TypeIdx) -> Self {
+        self.return_type = ty;
+        self
     }
 
     fn str_text(&self, id: u32) -> String {
@@ -354,6 +536,17 @@ impl<'a> ComptimeEvaluator<'a> {
             AstTag::MemberAccess => self.eval_member_access(&n, scope, ctx),
             AstTag::AtCall => self.eval_at_call(&n, scope, ctx),
             AstTag::Call => self.eval_call(&n, scope, ctx),
+            // `x as T` to a builtin integer type: lhs = operand, rhs = type.
+            AstTag::AsCast => {
+                let v = self.eval(NodeIdx::new(n.lhs), scope, ctx);
+                let k = self.types.get(TypeIdx::new(n.rhs));
+                if k.kind == TypeKind::Int {
+                    v.cast_int(k.a as u16, k.b != 0)
+                        .unwrap_or(ComptimeValue::None)
+                } else {
+                    ComptimeValue::None
+                }
+            }
             // Operator/construct we don't fold yet — None keeps optional-fold
             // callers silent; eval_required turns it into a diagnostic.
             _ => ComptimeValue::None,
@@ -437,11 +630,13 @@ impl<'a> ComptimeEvaluator<'a> {
         let op = unary_op_from_u8(n.op);
         match op {
             UnaryOp::Neg => match v {
-                ComptimeValue::Int { width, .. } => {
-                    let neg = (v.as_u64() as i64).wrapping_neg() as u64;
+                // Negation is arithmetic, so it is done at 64 bits like the
+                // rest: minus a `u8` 5 is -5 until it is stored somewhere.
+                ComptimeValue::Int { .. } => {
+                    let neg = (v.exact_int().unwrap_or(0) as i64).wrapping_neg();
                     ComptimeValue::Int {
-                        bits: neg,
-                        width,
+                        bits: neg as u64,
+                        width: 64,
                         is_signed: true,
                     }
                 }
@@ -461,7 +656,7 @@ impl<'a> ComptimeEvaluator<'a> {
                     width,
                     is_signed,
                 } => ComptimeValue::Int {
-                    bits: !bits,
+                    bits: norm_int(!bits, width, is_signed),
                     width,
                     is_signed,
                 },
@@ -510,7 +705,36 @@ impl<'a> ComptimeEvaluator<'a> {
             return r;
         }
 
-        // Integer arithmetic / bitwise / comparison.
+        // Any two integers compare by their mathematical values, whatever
+        // their widths and signs: a `u8` byte against 300, an `i32` against
+        // a `u64`.
+        if let (Some(x), Some(y)) = (l.exact_int(), r.exact_int()) {
+            match op {
+                BinOp::Eq => return ComptimeValue::Bool(x == y),
+                BinOp::Ne => return ComptimeValue::Bool(x != y),
+                BinOp::Lt => return ComptimeValue::Bool(x < y),
+                BinOp::Le => return ComptimeValue::Bool(x <= y),
+                BinOp::Gt => return ComptimeValue::Bool(x > y),
+                BinOp::Ge => return ComptimeValue::Bool(x >= y),
+                _ => {}
+            }
+        }
+        // Arithmetic is done at 64 bits on exact values, whatever the
+        // operands' types; a narrow type only takes effect where a value is
+        // stored, passed, returned or cast. Computing at a narrow operand's
+        // type instead would need to know that the other operand is a
+        // literal and not a `u64`, and the two cannot be told apart here.
+        // (A comp value is typed by where it is used, so `a + b` on two `u8`
+        // comp parameters is 400 for 200 + 200, as in a runtime position.)
+        let widen = |v: ComptimeValue| match v {
+            ComptimeValue::Int {
+                width, is_signed, ..
+            } if width < 64 => v.coerce_int(64, is_signed).unwrap_or(v),
+            _ => v,
+        };
+        let (l, r) = (widen(l), widen(r));
+
+        // Integer arithmetic / bitwise.
         if let (
             ComptimeValue::Int {
                 bits: a,
@@ -527,18 +751,12 @@ impl<'a> ComptimeEvaluator<'a> {
             let (a, b) = (*a, *b);
             let (mut lw, mut rw) = (*lw0, *rw0);
             let (ls, rs) = (*ls, *rs);
-            // An untyped integer folds at 64 bits, unsigned unless negative,
-            // so `x + 1` with a negative `x` met one operand of each sign and
-            // did not fold: a cfn given a negative argument could not even
-            // add to it. Two 64-bit operands of different signs are computed
-            // as signed, provided the unsigned one fits. Same-sign arithmetic
-            // is untouched: unsigned values still wrap as at run time (the
-            // folder cannot tell an untyped 3 from a u64 3).
+            // A signed operand meeting an unsigned one (`x + 1` with a
+            // negative `x`, a `u64` shifted by an `i32`) used not to fold at
+            // all. Same-sign arithmetic is untouched: unsigned values wrap
+            // as at run time, and so do signed ones.
             if ls != rs && lw == 64 && rw == 64 {
-                let unsigned_operand = if ls { b } else { a };
-                if unsigned_operand <= i64::MAX as u64 {
-                    return fold_signed_i64(op, a as i64, b as i64);
-                }
+                return fold_mixed_sign(op, (a, ls), (b, rs));
             }
             let is_comparison = matches!(
                 op,
@@ -562,7 +780,7 @@ impl<'a> ComptimeEvaluator<'a> {
             let w = lw;
             let sgn = ls;
             let mk = |bits: u64| ComptimeValue::Int {
-                bits,
+                bits: norm_int(bits, w, sgn),
                 width: w,
                 is_signed: sgn,
             };
@@ -821,7 +1039,20 @@ impl<'a> ComptimeEvaluator<'a> {
                     ctx.push_err("comp var-decl initializer must be a compile-time-known value");
                     return ExecResult::Error;
                 }
-                scope.bind(self.str_text(name_id), v);
+                let name = self.str_text(name_id);
+                let declared = TypeIdx::new(self.nodes.get_extra(ExtraIdx::new(extra + 1)));
+                // A plain literal must fit its declared type, as at run
+                // time; a computed value is stored the way an assignment
+                // stores it.
+                let literal = is_plain_literal(self.nodes, init_idx);
+                let v = match bind_argument(self.types, v, declared, literal) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        ctx.push_err(format!("comp `{name}`: {why}"));
+                        return ExecResult::Error;
+                    }
+                };
+                scope.bind(name, v);
                 ExecResult::Continue
             }
             AstTag::Assign => {
@@ -839,6 +1070,13 @@ impl<'a> ComptimeEvaluator<'a> {
                     ctx.push_err("comp assignment value must be a compile-time-known value");
                     return ExecResult::Error;
                 }
+                // A variable keeps its type across assignments.
+                let v = match scope.lookup(&name) {
+                    Some(&ComptimeValue::Int {
+                        width, is_signed, ..
+                    }) => v.stored_as(width, is_signed),
+                    _ => v,
+                };
                 if !scope.set(&name, v) {
                     ctx.push_err(format!(
                         "assignment to undeclared variable `{name}` (declare with `var` first)"
@@ -936,11 +1174,23 @@ impl<'a> ComptimeEvaluator<'a> {
                 if val_idx.is_none() {
                     *out_return = ComptimeValue::None;
                 } else {
-                    *out_return = self.eval(val_idx, scope, ctx);
-                    if out_return.is_none() {
+                    let v = self.eval(val_idx, scope, ctx);
+                    if v.is_none() {
                         ctx.push_err("comp `return` expression must fold to a value");
                         return ExecResult::Error;
                     }
+                    // The result has the declared return type, stored like
+                    // any other value: a `u8` returned from a `u64` function
+                    // is a u64 to the caller, and `x + 1` returned as `u32`
+                    // wraps at 32 bits as it does at run time.
+                    let literal = is_plain_literal(self.nodes, val_idx);
+                    *out_return = match bind_argument(self.types, v, self.return_type, literal) {
+                        Ok(v) => v,
+                        Err(why) => {
+                            ctx.push_err(format!("comp `return`: {why}"));
+                            return ExecResult::Error;
+                        }
+                    };
                 }
                 ExecResult::Returned
             }
@@ -1024,10 +1274,14 @@ impl<'a> ComptimeEvaluator<'a> {
                 ctx.push_err("comp `for` bounds must fold to integers");
                 return ExecResult::Error;
             };
-            // The index is as wide as the wider bound and signed if either
-            // is; a literal folds at 64 bits, so it never narrows the other.
-            let width = (*sw).max(*ew);
-            let is_signed = *ss || *es;
+            // Two bounds of one type count in that type; otherwise the index
+            // is 64 bits wide and signed if either bound is, like the
+            // arithmetic that meets it in the body.
+            let (width, is_signed) = if sw == ew && ss == es {
+                (*sw, *ss)
+            } else {
+                (64, *ss || *es)
+            };
             let exact = |v: &ComptimeValue, signed: bool| {
                 if signed {
                     v.as_i64() as i128
@@ -1061,7 +1315,7 @@ impl<'a> ComptimeEvaluator<'a> {
             }
             let item = match range {
                 Some((_, _, width, is_signed)) => ComptimeValue::Int {
-                    bits: cur as i64 as u64,
+                    bits: norm_int(cur as i64 as u64, width, is_signed),
                     width,
                     is_signed,
                 },
@@ -1337,27 +1591,40 @@ mod tests {
     }
 
     #[test]
-    fn mixed_signedness_overflow_is_none() {
-        // i64::MAX - -1 does not fit i64: no fold, rather than a wrap to
-        // i64::MIN. Likewise a shift by a negative count.
+    fn mixed_signedness_result_takes_the_sign_it_needs() {
+        // i64::MAX - -1 is 2^63: it does not fit i64, so it is unsigned,
+        // not a wrap to i64::MIN. A shift by a negative count does not fold.
         let mut s = NodeStore::new();
         let (a, b) = (num(&mut s, i64::MAX as u64, false), num(&mut s, 1, true));
         let sub = binop(&mut s, BinOp::Sub, a, b);
-        assert!(eval1(&s, sub).is_none());
-        let mul = binop(&mut s, BinOp::Mul, a, b);
-        assert_eq!(eval1(&s, mul).as_i64(), -i64::MAX);
+        assert_eq!(
+            eval1(&s, sub),
+            ComptimeValue::Int {
+                bits: 1u64 << 63,
+                width: 64,
+                is_signed: false
+            }
+        );
         let eight = num(&mut s, 8, false);
         let shr = binop(&mut s, BinOp::Shr, eight, b);
         assert!(eval1(&s, shr).is_none());
     }
 
     #[test]
-    fn mixed_signedness_with_a_huge_unsigned_is_none() {
-        // An unsigned operand past i64::MAX has no signed reading.
+    fn mixed_signedness_with_a_huge_unsigned_stays_unsigned() {
+        // An unsigned operand past i64::MAX has no signed reading: the sum
+        // is computed on the bits and stays unsigned. u64::MAX + -6.
         let mut s = NodeStore::new();
         let (a, b) = (num(&mut s, u64::MAX, false), num(&mut s, 6, true));
         let add = binop(&mut s, BinOp::Add, a, b);
-        assert!(eval1(&s, add).is_none());
+        assert_eq!(
+            eval1(&s, add),
+            ComptimeValue::Int {
+                bits: u64::MAX - 6,
+                width: 64,
+                is_signed: false
+            }
+        );
     }
 
     #[test]

@@ -1,0 +1,392 @@
+// Declared integer types in compile-time code. A compile-time value used to
+// keep the shape it folded with (64 bits, unsigned unless negative) however
+// it was declared, so:
+//   - an `i32` holding 2 was unsigned, and `v - 3` wrapped to 2^64 - 1;
+//   - a `u8` never wrapped at 8 bits;
+//   - a typed comp binding plus a literal (`b + 1` with a `u16` `b`) did not
+//     fold at all, and neither did `as`.
+// Parameters, `var`s and results now take their declared type, and `as`
+// between integer types folds. Arithmetic itself is done at 64 bits on exact
+// values (never at a narrow operand's type: the other operand may be a
+// literal, but it may as well be a `u64`, and the two look the same here);
+// a narrow type takes effect where a value is stored, passed, returned or
+// cast, and that is where narrow arithmetic wraps. Each cfn below has a
+// runtime twin with the same body where the point is that the two agree.
+
+const { assert } = import("test");
+
+cfn stepsDownComp(from: i32) i32 {
+    var v: i32 = from;
+    var n: i32 = 0;
+    while (v > -3) {
+        v = v - 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+fn stepsDownRun(from: i32) i32 {
+    var v: i32 = from;
+    var n: i32 = 0;
+    while (v > -3) {
+        v = v - 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+cfn wrapByteComp(x: u8) u8 {
+    var v: u8 = x;
+    v = v + 100;
+    return v;
+}
+
+fn wrapByteRun(x: u8) u8 {
+    var v: u8 = x;
+    v = v + 100;
+    return v;
+}
+
+cfn wrapSignedComp(x: i8) i8 {
+    var v: i8 = x;
+    v = v + 1;
+    return v;
+}
+
+cfn belowZeroComp(a: u32, b: u32) bool { return a - b < 10; }
+fn belowZeroRun(a: u32, b: u32) bool { return a - b < 10; }
+
+// FNV-1a: `as`, xor and a wrapping u32 multiply over the bytes of a string.
+cfn hashComp(s: str) u32 {
+    var h: u32 = 2166136261;
+    for b in s {
+        h = h ^ (b as u32);
+        h = h * 16777619;
+    }
+    return h;
+}
+
+fn hashRun(s: []u8) u32 {
+    var h: u32 = 2166136261;
+    for b in s {
+        h = h ^ (b as u32);
+        h = h * 16777619;
+    }
+    return h;
+}
+
+cfn sumBytes(s: str) u32 {
+    var t: u32 = 0;
+    for b in s {
+        t = t + (b as u32);
+    }
+    return t;
+}
+
+cfn lowByte(x: u32) u8 { return x as u8; }
+cfn signOf(x: u8) i8 { return x as i8; }
+
+// A u64 still wraps like a u64.
+cfn mixComp(x: u64) u64 {
+    var h: u64 = x;
+    h = h - 100;
+    h = h ^ (h >> 31);
+    return h;
+}
+
+// Operands of different types: nothing is narrowed.
+cfn addWide(a: u64, b: u32) u64 { return a + b; }
+cfn mulWide(a: u64, b: u8) u64 { return a * b; }
+cfn shiftWide(a: u64, s: u8) u64 { return a << s; }
+cfn maskOf(s: u8) u64 { return (1 << s) - 1; }
+cfn castThenShift(x: u8) u64 { return (1 as u64) << x; }
+cfn addNarrow(a: u8, b: u32) u32 { return a + b; }
+cfn addSigned(a: i8, b: i32) i32 { return a + b; }
+cfn divWide(a: u64, b: u8) u64 { return a / b + a % b; }
+cfn bigLiteral(x: u16) u32 { return x & 0xFFFFFFFF; }
+
+cfn sumTo(b: u8) u64 {
+    var t: u64 = 0;
+    for i in 0:b {
+        t = t + i;
+    }
+    return t;
+}
+
+cfn sumToNarrow(b: u8) u32 {
+    var t: u32 = 0;
+    for i in 0:b {
+        t = t + i;
+    }
+    return t;
+}
+
+cfn bitsBelow(b: u8) u64 {
+    var t: u64 = 0;
+    for i in 0:b {
+        t = t | (1 << i);
+    }
+    return t;
+}
+
+cfn sumBytesNoCast(s: str) u32 {
+    var t: u32 = 0;
+    for b in s {
+        t = t + b;
+    }
+    return t;
+}
+
+cfn mixedBounds(a: i8, b: u8) i32 {
+    var t: i32 = 0;
+    for i in a:b {
+        t = t + 1;
+    }
+    return t;
+}
+
+// A 64-bit variable stays 64 bits wide when a narrower value is assigned.
+cfn assignNarrowIntoWide(a: u32) u64 {
+    var t: u64 = 0;
+    t = a;
+    t = t << 40;
+    return t;
+}
+
+// ...and a signed one stays signed.
+cfn signedStaysSigned(x: i64) i64 {
+    var v: i64 = x;
+    v = 7;
+    return v - 10;
+}
+
+// The result has the declared return type: a `u8` returned as `u64` is a
+// u64 to the caller, so the recursion does not wrap at 8 bits.
+cfn fib(n: u8) u64 {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+cfn square(x: u32) u32 { return x * x; }
+fn squareOfComp(comp k: u8) u32 {
+    comp const s: u32 = square(k);
+    return s;
+}
+
+// i64 arithmetic wraps as at run time.
+cfn timesFour(x: i64) i64 { return x * 4; }
+
+// A signed operand meeting an unsigned one: the result takes the sign its
+// value needs, so one past i64::MAX is still a u64.
+cfn shiftByI32(a: u64, s: i32) u64 { return a << s; }
+cfn scaleByI32(h: u64, k: i32) u64 { return h * k; }
+cfn wrapsBelowZero(a: u64, b: i32) bool {
+    var d: u64 = a - b;
+    return d > 100;
+}
+cfn allBits(n: i32) u64 {
+    var t: u64 = 0;
+    var i: i32 = 0;
+    while (i < n) {
+        t = t | (1 << i);
+        i = i + 1;
+    }
+    return t;
+}
+
+// A computed argument is stored like an assignment: `a - 1` with a u32 0
+// arrives as 4294967295, and adding 1 brings it back to 0.
+cfn plusOne(x: u32) u32 { return x + 1; }
+cfn minusThenPlus(a: u32) u32 { return plusOne(a - 1); }
+
+cfn minusOneI8() i8 { return -1; }
+cfn twoFiftyFiveI16() i16 { return 255; }
+fn widenComp(T: type, comp a: T) i64 { return a as i64; }
+
+// Two comp values of one narrow type add up exactly, the same in a folded
+// position and a runtime one.
+fn sumEverywhere(comp a: u8, comp b: u8) u32 {
+    comp const folded: u32 = a + b;
+    var runtime: u32 = a + b;
+    comp if (a + b > 255) {
+        return folded * 1000 + runtime + 1000000;
+    }
+    return folded * 1000 + runtime;
+}
+
+fn sumOfCompParams(comp a: u8, comp b: u32) u32 {
+    comp if (a + b > 300) {
+        return 1;
+    } else {
+        return 2;
+    }
+}
+
+fn pickBySign(comp k: i32) u32 {
+    comp if (k - 5 < 0) {
+        return 1;
+    } else {
+        return 2;
+    }
+}
+
+tfn signedVariableGoesBelowZero() {
+    assert(stepsDownComp(2), 5);
+    assert(stepsDownRun(2), 5);
+    assert(stepsDownComp(-1), 2);
+}
+
+tfn narrowTypesWrapAtTheirWidth() {
+    assert(wrapByteComp(200), 44);
+    assert(wrapByteRun(200), 44);
+    assert(wrapByteComp(100), 200);
+    assert(wrapSignedComp(127), -128);
+    assert(belowZeroComp(3, 5) as u8, 0);
+    assert(belowZeroRun(3, 5) as u8, 0);
+    assert(belowZeroComp(5, 3) as u8, 1);
+}
+
+tfn castsFold() {
+    assert(sumBytes("abc"), 294);
+    assert(lowByte(300), 44);
+    assert(signOf(255), -1);
+    const folded: u32 = hashComp("hello");
+    const ran: u32 = hashRun("hello");
+    assert((folded == ran) as u8, 1);
+    assert(folded, 1335831723);
+}
+
+tfn u64StillWraps() {
+    var x: u64 = mixComp(5);
+    assert((x == 18446744065119617118) as u8, 1);
+}
+
+tfn differentTypesMeetAt64Bits() {
+    var a: u64 = addWide(4294967295, 1);
+    assert((a == 4294967296) as u8, 1);
+    var m: u64 = mulWide(10, 200);
+    assert(m as u32, 2000);
+    var sh: u64 = shiftWide(1, 40);
+    assert((sh == 1099511627776) as u8, 1);
+    var mask: u64 = maskOf(40);
+    assert((mask == 1099511627775) as u8, 1);
+    var cs: u64 = castThenShift(40);
+    assert((cs == 1099511627776) as u8, 1);
+    assert(addNarrow(200, 100), 300);
+    assert(addSigned(-1, 1000), 999);
+    var d: u64 = divWide(1000, 7);
+    assert(d as u32, 148);
+    assert(bigLiteral(7), 7);
+}
+
+tfn loopsOverTypedBounds() {
+    var s: u64 = sumTo(200);
+    assert(s as u32, 19900);
+    assert(sumToNarrow(200), 19900);
+    var bits: u64 = bitsBelow(40);
+    assert((bits == 1099511627775) as u8, 1);
+    assert(sumBytesNoCast("abc"), 294);
+    assert(mixedBounds(-3, 100), 103);
+}
+
+tfn variablesKeepTheirType() {
+    var t: u64 = assignNarrowIntoWide(5);
+    assert((t == 5497558138880) as u8, 1);
+    var v: i64 = signedStaysSigned(1);
+    assert((v == -3) as u8, 1);
+}
+
+tfn resultsTakeTheReturnType() {
+    var f: u64 = fib(20);
+    assert(f as u32, 6765);
+    assert(squareOfComp(200), 40000);
+}
+
+tfn wideSignedWraps() {
+    var z: i64 = timesFour(4611686018427387904);
+    assert((z == 0) as u8, 1);
+}
+
+tfn signedMeetsUnsigned() {
+    var top: u64 = shiftByI32(1, 63);
+    assert((top == 9223372036854775808) as u8, 1);
+    var scaled: u64 = scaleByI32(4611686018427387904, 3);
+    assert((scaled == 13835058055282163712) as u8, 1);
+    assert(wrapsBelowZero(3, 5) as u8, 1);
+    var all: u64 = allBits(64);
+    assert((all == 18446744073709551615) as u8, 1);
+}
+
+tfn computedArgumentIsStoredNotRangeChecked() {
+    assert(minusThenPlus(0), 0);
+    assert(minusThenPlus(7), 7);
+}
+
+// Instances are named by value, so an i8 -1 and an i16 255 do not share one.
+tfn compInstancesAreDistinguishedByValue() {
+    assert((widenComp(i64, minusOneI8()) == -1) as u8, 1);
+    assert((widenComp(i64, twoFiftyFiveI16()) == 255) as u8, 1);
+    assert((widenComp(i64, minusOneI8()) == -1) as u8, 1);
+}
+
+tfn compSumIsTheSameEverywhere() {
+    assert(sumEverywhere(200, 100), 1300300);
+    assert(sumEverywhere(1, 2), 3003);
+}
+
+tfn compParametersOfDifferentTypes() {
+    assert(sumOfCompParams(200, 200), 1);
+    assert(sumOfCompParams(1, 2), 2);
+}
+
+// `-ALIGN` on a cast-typed const is the wrapped mask, not an error.
+const ALIGN = 16 as u32;
+const ALIGN_MASK = -ALIGN;
+const PAGE = 4096 as u64;
+const PAGE_MASK = -PAGE;
+
+tfn negatedCastConstIsAMask() {
+    var m: u32 = ALIGN_MASK;
+    assert(m, 4294967280);
+    var x: u64 = 10000;
+    var pm: u64 = PAGE_MASK;
+    assert((x & pm) as u32, 8192);
+}
+
+tfn typedCompBindingsFoldWithLiterals() {
+    comp const b: u16 = 5;
+    var taken: u32 = 0;
+    comp if (b + 1 > 3) {
+        taken = 1;
+    }
+    assert(taken, 1);
+    comp const s: i32 = 2;
+    taken = 0;
+    comp if (s - 5 < 0) {
+        taken = 1;
+    }
+    assert(taken, 1);
+    // A narrow comp value in a wider computation is not narrowed.
+    comp const k: u8 = 40;
+    comp const wide: u64 = 1 << k;
+    var w: u64 = wide;
+    assert((w == 1099511627776) as u8, 1);
+    comp const n: u8 = 200;
+    comp const total: u64 = n * 2;
+    var tot: u64 = total;
+    assert(tot as u32, 400);
+}
+
+tfn typedCompParameter() {
+    assert(pickBySign(2), 1);
+    assert(pickBySign(9), 2);
+}
+
+const WITH_CAST = 300 as u8;
+
+tfn castInAConstInitializer() {
+    var x: u8 = WITH_CAST;
+    assert(x, 44);
+    var a: [3 as u8]u32 = [7; 3];
+    assert(a[2], 7);
+}

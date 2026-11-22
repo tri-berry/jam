@@ -1,0 +1,10 @@
+// A negative value has no place in an unsigned parameter.
+// expect-error: argument to cfn `id` (param `x`): value -1 does not fit `u32`
+
+cfn id(x: u32) u32 {
+    return x;
+}
+
+fn main() u8 {
+    return id(-1) as u8;
+}

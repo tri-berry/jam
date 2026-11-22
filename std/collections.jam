@@ -201,12 +201,25 @@ pub fn Vec(T: type) type {
         // independent values and the slice's storage keeps its own. A
         // bitwise copy gave a drop-bearing element two owners, and both
         // dropped it. For plain T the clone is the value itself.
+        //
+        // `other` may view this vector's own elements
+        // (`v.appendSlice(v.asSlice())`). Making room can move the buffer,
+        // which would leave `other` pointing at freed memory, so where it
+        // pointed is noted as an offset first and followed to the new buffer.
         fn appendSlice(self: mut Self, other: []T) {
             var n: u32 = other.len as u32;
+            const base: u64 = self.ptr as u64;
+            const src: u64 = other.ptr as u64;
+            const bytes: u64 = (self.capacity as u64) * @sizeOf(T);
+            const own: bool = src >= base && src < base + bytes;
             self.reserve(n);
+            var from: *mut[] T = src as *mut[] T;
+            if (own) {
+                from = ((self.ptr as u64) + (src - base)) as *mut[] T;
+            }
             var i: u32 = 0;
             while (i < n) {
-                self.ptr[self.length + i] = other[i].clone();
+                self.ptr[self.length + i] = from[i].clone();
                 i = i + 1;
             }
             self.length = self.length + n;

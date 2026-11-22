@@ -1427,6 +1427,14 @@ fn emit_inst_impl<'ctx>(
                 }
             };
             let pk = lctx.ctx.type_pool.get(pointee_ty).kind;
+            // A many-item pointer steps over whole elements, whatever the
+            // element is. With an ARRAY element (`[][2]u8`, a `Vec([2]u8)`'s
+            // buffer) the pointee looked like an array to index INTO, so
+            // `s[i]` as an lvalue landed on byte `i` of the first element
+            // instead of on element `i`: `s[1].clone()` of [[1,2],[3,4]] read
+            // [2,3], and a `Vec` of arrays stored its elements overlapping.
+            let steps_elements =
+                !alloca_like && lctx.ctx.type_pool.get(base_inst.ty).kind == TypeKind::PtrMany;
             let mut idx_val = emit_inst(lctx, inst.b)?.ok_or("IndexAddr idx")?;
             let i64ty = lctx.ctx.context().i64_type();
             if idx_val.type_of() != i64ty {
@@ -1437,7 +1445,7 @@ fn emit_inst_impl<'ctx>(
             }
             let elem_ty = TypeIdx::new(lctx.ctx.type_pool.get(inst.ty).a);
             let elem_llvm = lctx.ctx.get_llvm_type(elem_ty)?;
-            if pk == TypeKind::Array {
+            if pk == TypeKind::Array && !steps_elements {
                 let arr_llvm = lctx.ctx.get_llvm_type(pointee_ty)?;
                 return Ok(Some(
                     lctx.ctx

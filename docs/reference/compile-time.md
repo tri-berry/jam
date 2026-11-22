@@ -36,7 +36,12 @@ fn size() u32 {
 compile time and emits code into the caller (`std.fmt.print` is one; the
 format string is parsed during compilation). The body may use `var`, assignment,
 `if`, `while`, `for` (integer ranges, and byte walks over a string),
-`break`, `continue` and `return`. A `cfn` **method** is an
+`break`, `continue` and `return`. Integers keep their declared types there: a
+parameter, `var` or result declared `i32` or `u8` holds a value of that type. The
+arithmetic itself is done at 64 bits on exact values; a narrow type takes effect where
+a value is stored, passed, returned or cast, which is where it wraps, as narrow
+arithmetic does at run time. A literal that does not fit the parameter or variable it
+is given to is an error. `as` between integer types folds. A `cfn` **method** is an
 ordinary runtime function that opts into compiler-synthesized call sites:
 `cfn drop` registers with automatic drop, `cfn clone` with `.clone()`,
 `cfn at`/`setAt`/`len` with `v[i]` indexing (on plain bindings and field

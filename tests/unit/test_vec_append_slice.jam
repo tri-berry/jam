@@ -59,6 +59,48 @@ tfn appendingTheSameSliceTwice() {
     assert(drops, 3);
 }
 
+// Appending a vector's own elements. Making room can move the buffer; the
+// slice passed in then pointed at freed memory, and the copies were garbage
+// (the length came out right, the contents did not).
+tfn appendingAVectorToItself() {
+    var v: Vec(u32) = Vec(u32).empty();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    var round: u32 = 0;
+    while (round < 5) {
+        v.appendSlice(v.asSlice());
+        round = round + 1;
+    }
+    assert(v.len(), 96);
+    var sum: u32 = 0;
+    for x in v.asSlice() {
+        sum = sum + x;
+    }
+    assert(sum, 192);
+    assert(v[0], 1);
+    assert(v[94], 2);
+    assert(v[95], 3);
+}
+
+fn doubleItself(drops: *mut u32, clones: *mut u32) u32 {
+    var v: Vec(Tracked) = Vec(Tracked).empty();
+    v.push(Tracked { value: 5, dropSink: drops, cloneSink: clones });
+    v.push(Tracked { value: 6, dropSink: drops, cloneSink: clones });
+    v.appendSlice(v.asSlice());
+    v.appendSlice(v.asSlice()[1..3]);
+    return v.len();
+}
+
+// Two originals, then 2 + 2 clones: six values, each dropped once.
+tfn appendingADropBearingVectorToItself() {
+    var drops: u32 = 0;
+    var clones: u32 = 0;
+    assert(doubleItself(&drops, &clones), 6);
+    assert(clones, 4);
+    assert(drops, 6);
+}
+
 // Plain elements are still a straight copy.
 tfn plainElements() {
     var v: Vec(u8) = Vec(u8).empty();

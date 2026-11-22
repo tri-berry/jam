@@ -1,0 +1,10 @@
+// A cfn argument takes its parameter's declared type, so it must fit it.
+// expect-error: argument to cfn `id` (param `x`): value 300 does not fit `u8`
+
+cfn id(x: u8) u8 {
+    return x;
+}
+
+fn main() u8 {
+    return id(300);
+}

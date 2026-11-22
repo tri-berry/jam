@@ -502,7 +502,8 @@ impl<'ctx> CodegenContext<'ctx> {
         caller_scope: &ComptimeScope,
         line: u32,
     ) -> Result<ComptimeValue, String> {
-        let ev = ComptimeEvaluator::new(&self.node_store, &self.string_pool, &self.type_pool);
+        let ev = ComptimeEvaluator::new(&self.node_store, &self.string_pool, &self.type_pool)
+            .returning(fn_ast.return_type);
         let depth = Cell::new(0u32);
         let total = Cell::new(0u32);
         let loc = SrcLoc::new("", line);
@@ -521,6 +522,15 @@ impl<'ctx> CodegenContext<'ctx> {
                     fn_ast.name, fn_ast.args[i].name
                 ));
             }
+            // The parameter's declared type applies to the argument.
+            let literal = crate::comptime::is_plain_literal(&self.node_store, arg_idx);
+            let v = crate::comptime::bind_argument(&self.type_pool, v, fn_ast.args[i].ty, literal)
+                .map_err(|why| {
+                    format!(
+                        "argument to cfn `{}` (param `{}`): {why}",
+                        fn_ast.name, fn_ast.args[i].name
+                    )
+                })?;
             outer.bind(fn_ast.args[i].name.clone(), v);
         }
 
@@ -2802,7 +2812,17 @@ impl CompCallResolver for CfnResolver<'_, '_> {
         // A fresh lexical scope: the callee sees only its bound params.
         let mut scope = ComptimeScope::new();
         for (p, v) in f.args.iter().zip(args.iter()) {
-            scope.bind(p.name.clone(), v.clone());
+            // The parameter's declared type applies here as it does for a
+            // call from runtime code. Only values arrive here, not the
+            // argument expressions, so every argument is stored like a
+            // computed one.
+            match crate::comptime::bind_argument(&self.ctx.type_pool, v.clone(), p.ty, false) {
+                Ok(v) => scope.bind(p.name.clone(), v),
+                Err(_) => {
+                    self.depth.set(self.depth.get() - 1);
+                    return ComptimeValue::None;
+                }
+            }
         }
         let mut ret = ComptimeValue::None;
         let mut iter = 0u32;
@@ -2813,7 +2833,8 @@ impl CompCallResolver for CfnResolver<'_, '_> {
             &self.ctx.node_store,
             &self.ctx.string_pool,
             &self.ctx.type_pool,
-        );
+        )
+        .returning(f.return_type);
         let mut nested = CfnResolver {
             ctx: self.ctx,
             depth: self.depth,

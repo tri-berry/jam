@@ -1951,6 +1951,35 @@ fn fold_const_in_module(
     v
 }
 
+/// Whether a const initializer contains an `as` cast, looking through the
+/// module consts it names (to a bounded depth).
+fn const_init_has_cast(gctx: &AstGenCtx, idx: NodeIdx, module: &str, depth: u32) -> bool {
+    if idx.is_none() {
+        return false;
+    }
+    let n = *gctx.ctx.node_store.get(idx);
+    match n.tag {
+        AstTag::AsCast => true,
+        AstTag::UnaryOp => const_init_has_cast(gctx, NodeIdx::new(n.lhs), module, depth),
+        AstTag::BinaryOp => {
+            const_init_has_cast(gctx, NodeIdx::new(n.lhs), module, depth)
+                || const_init_has_cast(gctx, NodeIdx::new(n.rhs), module, depth)
+        }
+        AstTag::Variable if depth > 0 => {
+            let name = str_at(gctx, n.lhs);
+            let key = if module.is_empty() {
+                name
+            } else {
+                format!("{module}.{name}")
+            };
+            gctx.ctx.get_module_const(&key).is_some_and(|mc| {
+                const_init_has_cast(gctx, mc.init_expr, &mc.module_path, depth - 1)
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Lower a module const's initializer at a use site. The init expression
 /// lives at the const's declaration (maybe in another file), so an error is
 /// anchored back at the use and names the const.
@@ -1991,7 +2020,14 @@ fn lower_const_init(
             || (n.tag == AstTag::UnaryOp
                 && gctx.ctx.node_store.get(NodeIdx::new(n.lhs)).tag == AstTag::NumberLit)
     };
-    if mc.declared_type.is_none() && !plain_literal && want != gctx.cast_hint {
+    // An initializer with an `as` in it (directly or through another const)
+    // is not range-checked: inside a cast the target is a width hint, and
+    // `const ALIGN = 16 as u32; const MASK = -ALIGN;` means the wrapped mask.
+    if mc.declared_type.is_none()
+        && !plain_literal
+        && want != gctx.cast_hint
+        && !const_init_has_cast(gctx, mc.init_expr, &mc.module_path, 8)
+    {
         let wk = gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, want));
         if wk.kind == TypeKind::Int
             && let ComptimeValue::Int {
@@ -4057,8 +4093,21 @@ fn lower_arg(gctx: &mut AstGenCtx, arg_idx: NodeIdx, p: &Param) -> Result<JirRef
 /// cache key + LLVM symbol (the linker then merged them).
 fn comp_value_spelling(v: &ComptimeValue, gctx: &AstGenCtx) -> String {
     match v {
+        // By sign and mathematical value, so the width a value happens to
+        // carry cannot make two different values share a name: an `i8` -1
+        // and an `i16` 255 both spelled `i255` when the value was masked to
+        // its own width, and the second instantiation reused the first.
         ComptimeValue::Int { is_signed, .. } => {
-            format!("{}{}", if *is_signed { "i" } else { "u" }, v.as_u64())
+            if *is_signed {
+                let x = v.as_i64();
+                if x < 0 {
+                    format!("in{}", x.unsigned_abs())
+                } else {
+                    format!("i{x}")
+                }
+            } else {
+                format!("u{}", v.as_u64())
+            }
         }
         ComptimeValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         ComptimeValue::Str(sid) => {
@@ -4157,6 +4206,19 @@ fn astgen_comp_instantiated_call(
                         TypeIdx::NONE,
                     ));
                 }
+                // The parameter's declared type applies to the argument.
+                let literal = crate::comptime::is_plain_literal(&gctx.ctx.node_store, arg_idx);
+                let v = match crate::comptime::bind_argument(&gctx.ctx.type_pool, v, p.ty, literal)
+                {
+                    Ok(v) => v,
+                    Err(why) => {
+                        return Ok(recover_here(
+                            gctx,
+                            format!("argument for comp param `{}`: {why}", p.name),
+                            TypeIdx::NONE,
+                        ));
+                    }
+                };
                 suffix.push_str("__");
                 suffix.push_str(&comp_value_spelling(&v, gctx));
                 comp_subst.insert(p.name.clone(), v);
@@ -5544,7 +5606,8 @@ fn astgen_comptime_fn_call(
             &gctx.ctx.node_store,
             &gctx.ctx.string_pool,
             &gctx.ctx.type_pool,
-        );
+        )
+        .returning(fn_ast.return_type);
         let mut diags = jam_core::diag::Diagnostics::new();
         let mut ctx = CompCtx {
             resolver: None,
@@ -5567,7 +5630,19 @@ fn astgen_comptime_fn_call(
                 );
                 return Ok(recover_here(gctx, msg, TypeIdx::NONE));
             }
-            outer.bind(fn_ast.args[i as usize].name.clone(), v);
+            let p = &fn_ast.args[i as usize];
+            let literal = crate::comptime::is_plain_literal(&gctx.ctx.node_store, arg_idx);
+            let v = match crate::comptime::bind_argument(&gctx.ctx.type_pool, v, p.ty, literal) {
+                Ok(v) => v,
+                Err(why) => {
+                    let msg = format!(
+                        "argument to cfn `{}` (param `{}`): {why}",
+                        fn_ast.name, p.name
+                    );
+                    return Ok(recover_here(gctx, msg, TypeIdx::NONE));
+                }
+            };
+            outer.bind(p.name.clone(), v);
         }
     }
     let mut emitter = RecordingCfnEmitter::default();
@@ -5576,7 +5651,8 @@ fn astgen_comptime_fn_call(
             &gctx.ctx.node_store,
             &gctx.ctx.string_pool,
             &gctx.ctx.type_pool,
-        );
+        )
+        .returning(fn_ast.return_type);
         let mut diags = jam_core::diag::Diagnostics::new();
         let mut ctx = CompCtx {
             resolver: None,
