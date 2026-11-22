@@ -9217,13 +9217,149 @@ fn astgen_while(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     Ok(())
 }
 
-/// Lower `for x in start..end { body }`. Desugars to an explicit induction
+/// Whether a for-range bound has no type of its own: integer literals,
+/// untyped module consts and `comp` bindings, and arithmetic over those.
+/// Such a bound takes whatever type the loop gives it.
+fn bound_is_untyped(gctx: &AstGenCtx, idx: NodeIdx) -> bool {
+    let n = *gctx.ctx.node_store.get(idx);
+    match n.tag {
+        AstTag::NumberLit => n.flags & 2 == 0,
+        AstTag::Variable => {
+            let name = str_at(gctx, n.lhs);
+            if gctx.locals.contains_key(&name) {
+                return false;
+            }
+            if gctx.comp_scope.lookup(&name).is_some() {
+                return true;
+            }
+            lookup_bare_const(gctx, &name).is_some_and(|mc| mc.declared_type.is_none())
+        }
+        AstTag::UnaryOp => bound_is_untyped(gctx, NodeIdx::new(n.lhs)),
+        // Arithmetic only (Add..Shr); a comparison or logical op is a bool.
+        AstTag::BinaryOp => {
+            n.op <= jam_syntax::ast_flat::BinOp::Shr as u8
+                && bound_is_untyped(gctx, NodeIdx::new(n.lhs))
+                && bound_is_untyped(gctx, NodeIdx::new(n.rhs))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the exact constant `v` is representable in integer type `ty`.
+fn const_fits_type(gctx: &AstGenCtx, v: i128, ty: TypeIdx) -> bool {
+    let k = gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, ty));
+    if k.kind != TypeKind::Int {
+        return true;
+    }
+    let (min, max) = if k.b != 0 {
+        (-(1i128 << (k.a - 1)), (1i128 << (k.a - 1)) - 1)
+    } else {
+        (0, (1i128 << k.a) - 1)
+    };
+    v >= min && v <= max
+}
+
+/// The exact value of a for-range bound built only from integer literals,
+/// named constants, negation and integer arithmetic. `None` for any other
+/// shape, and for arithmetic too large even for an i128.
+fn const_bound_value(gctx: &AstGenCtx, idx: NodeIdx) -> Option<i128> {
+    use jam_syntax::ast_flat::{BinOp, UnaryOp};
+    let n = *gctx.ctx.node_store.get(idx);
+    match n.tag {
+        AstTag::NumberLit if n.flags & 2 == 0 => {
+            let v = ((n.lhs as u64) | ((n.rhs as u64) << 32)) as i128;
+            Some(if n.flags & 1 != 0 { -v } else { v })
+        }
+        AstTag::Variable => {
+            if gctx.locals.contains_key(&str_at(gctx, n.lhs)) {
+                return None;
+            }
+            match gctx.ctx.fold_comptime_expr_in(idx, &gctx.comp_scope) {
+                ComptimeValue::Int {
+                    bits, is_signed, ..
+                } => Some(if is_signed {
+                    bits as i64 as i128
+                } else {
+                    bits as i128
+                }),
+                _ => None,
+            }
+        }
+        AstTag::UnaryOp if n.op == UnaryOp::Neg as u8 => {
+            const_bound_value(gctx, NodeIdx::new(n.lhs))?.checked_neg()
+        }
+        AstTag::BinaryOp => {
+            let l = const_bound_value(gctx, NodeIdx::new(n.lhs))?;
+            let r = const_bound_value(gctx, NodeIdx::new(n.rhs))?;
+            // Bit operations and shifts only where the exact value cannot
+            // depend on the operand width: non-negative operands.
+            let plain = l >= 0 && r >= 0;
+            if n.op == BinOp::Add as u8 {
+                l.checked_add(r)
+            } else if n.op == BinOp::Sub as u8 {
+                l.checked_sub(r)
+            } else if n.op == BinOp::Mul as u8 {
+                l.checked_mul(r)
+            } else if n.op == BinOp::Div as u8 {
+                l.checked_div(r)
+            } else if n.op == BinOp::Mod as u8 {
+                l.checked_rem(r)
+            } else if n.op == BinOp::Shl as u8 && plain && r < 64 {
+                l.checked_mul(1i128 << r)
+            } else if n.op == BinOp::Shr as u8 && plain && r < 127 {
+                Some(l >> r)
+            } else if n.op == BinOp::BitAnd as u8 && plain {
+                Some(l & r)
+            } else if n.op == BinOp::BitOr as u8 && plain {
+                Some(l | r)
+            } else if n.op == BinOp::BitXor as u8 && plain {
+                Some(l ^ r)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Constant arithmetic in a for-range bound is computed at the bound's
+/// width, where it wraps: `0:(5 - 8)` became a u64 just under 2^64 and the
+/// loop ran, in practice, forever. So when a bound is constant arithmetic,
+/// its exact value must fit the bound's type. A lone literal already
+/// reports its own range error.
+fn check_const_bound_fits(
+    gctx: &AstGenCtx,
+    idx: NodeIdx,
+    which: &str,
+    ty: TypeIdx,
+) -> Result<(), String> {
+    let n = *gctx.ctx.node_store.get(idx);
+    if !matches!(n.tag, AstTag::UnaryOp | AstTag::BinaryOp) {
+        return Ok(());
+    }
+    let Some(v) = const_bound_value(gctx, idx) else {
+        return Ok(());
+    };
+    if !const_fits_type(gctx, v, ty) {
+        return Err(format!(
+            "for-range {which} bound ({v}) does not fit `{}`",
+            scalar_name(resolve_for_cmp(gctx.ctx, ty))
+        ));
+    }
+    Ok(())
+}
+
+/// Lower `for x in start:end { body }`. Desugars to an explicit induction
 /// variable looped while `x < end`, incremented in a dedicated step block (so
 /// `continue` re-runs the step before re-testing). Extra layout `[varName,
-/// start, end, bodyCount, body..]`. A bare-`Variable` end bound lends its
-/// declared type as the start's expected hint so the induction var adopts the
-/// bound's exact width and signedness; otherwise the narrower side of the
-/// comparison is widened (sext/zext).
+/// start, end, bodyCount, body..]`.
+///
+/// Both bounds are evaluated once, before the loop, the way Zig's `for`
+/// takes its length up front. The induction var's type is settled there
+/// too, from the bounds and never from the body: it is as wide as the wider
+/// bound, a bound with no type of its own (`0`, an untyped const, arithmetic
+/// over those) takes the other bound's type, and when neither has one it is
+/// `u64` (`i64` if either is negative).
 fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     if n.op == 1 {
         return astgen_for_each(gctx, n);
@@ -9235,6 +9371,32 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     let body_count = gctx.ctx.node_store.get_extra(ExtraIdx::new(extra + 3));
     let var_name = str_at(gctx, var_name_id);
 
+    // A bound with no type of its own (a literal, an untyped const,
+    // arithmetic over those) adopts the other bound's type. Its exact value,
+    // where known, says whether it fits there and whether it is negative.
+    let start_untyped = bound_is_untyped(gctx, start_idx);
+    let end_untyped = bound_is_untyped(gctx, end_idx);
+    let start_val = if start_untyped {
+        const_bound_value(gctx, start_idx)
+    } else {
+        None
+    };
+    let end_val = if end_untyped {
+        const_bound_value(gctx, end_idx)
+    } else {
+        None
+    };
+    let start_neg = start_val.is_some_and(|v| v < 0);
+    // The type two untyped bounds count in, and the one an untyped start
+    // falls back to when it does not fit the end's type.
+    let wide = |signed: bool| {
+        if signed { builtin::I64 } else { builtin::U64 }
+    };
+    let is_signed_int = |gctx: &AstGenCtx, t: TypeIdx| {
+        let k = gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, t));
+        k.kind == TypeKind::Int && k.b != 0
+    };
+
     let mut start_hint = TypeIdx::NONE;
     {
         let en = *gctx.ctx.node_store.get(end_idx);
@@ -9244,16 +9406,104 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
                 start_hint = t;
             }
         }
-        // A literal end bound makes the loop var u64. It used to type from
-        // the START literal (`0` -> u8), so `for i in 0:256` truncated the
-        // bound through u8 and never ran; smallest-fit on the end is no
-        // better (`i * i` wraps at u16 for `0:1024`). Indices are u64.
-        if en.tag == AstTag::NumberLit && en.flags & 3 == 0 {
-            start_hint = builtin::U64;
-        }
     }
-    let start_ref = astgen_expr(gctx, start_idx, start_hint)?;
-    let idx_ty = gctx.jfn.get_inst(start_ref).ty;
+    // An untyped end bound makes the loop var u64. It used to type from the
+    // START literal (`0` -> u8), so `for i in 0:256` truncated the bound
+    // through u8 and never ran; smallest-fit on the end is no better
+    // (`i * i` wraps at u16 for `0:1024`). Indices are u64, or i64 when
+    // either bound is negative (`-3:3`).
+    if end_untyped {
+        start_hint = wide(start_neg || end_val.is_some_and(|v| v < 0));
+    }
+    // A constant start too big for a local end's type keeps its own width
+    // (`1000:x` with a u8 `x` is an empty range, not an error).
+    if start_untyped
+        && !start_hint.is_none()
+        && let Some(v) = start_val
+        && !const_fits_type(gctx, v, start_hint)
+    {
+        start_hint = wide(start_neg || is_signed_int(gctx, start_hint));
+    }
+    // An untyped start with nothing to type it waits for the end bound.
+    // Lowered first it would be its smallest fit (`0` -> u8), and the loop
+    // would count in u8 whatever the end was: `0:(32 * 24)` computed 768 in
+    // u8 and never ran, `0:n + 1` wrapped at 255 and never stopped.
+    let typed_start = if start_untyped && start_hint.is_none() {
+        None
+    } else {
+        Some(astgen_expr(gctx, start_idx, start_hint)?)
+    };
+    let end_hint = match typed_start {
+        Some(r) => gctx.jfn.get_inst(r).ty,
+        None => wide(start_neg),
+    };
+    let mut end_ref = astgen_expr(gctx, end_idx, end_hint)?;
+    reject_void_call_value(gctx, end_ref)?;
+    let end_ty = gctx.jfn.get_inst(end_ref).ty;
+    let mut start_ref = match typed_start {
+        Some(r) => r,
+        None => {
+            let mut hint = end_ty;
+            if let Some(v) = start_val
+                && !const_fits_type(gctx, v, hint)
+            {
+                hint = wide(start_neg || is_signed_int(gctx, hint));
+            }
+            astgen_expr(gctx, start_idx, hint)?
+        }
+    };
+    let start_ty = gctx.jfn.get_inst(start_ref).ty;
+
+    let int_shape = |gctx: &AstGenCtx, t: TypeIdx| {
+        let k = gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, t));
+        (k.kind == TypeKind::Int).then_some((k.a, k.b != 0))
+    };
+    let (Some((start_width, ik_signed)), Some((end_width, end_signed))) =
+        (int_shape(gctx, start_ty), int_shape(gctx, end_ty))
+    else {
+        return Err("for-range bounds must be integers".into());
+    };
+    if start_ty != end_ty && ik_signed != end_signed {
+        return Err("for-range bounds have mismatched types; cast one side \
+                    with `as` so both bounds agree"
+            .into());
+    }
+    check_const_bound_fits(gctx, start_idx, "start", start_ty)?;
+    check_const_bound_fits(gctx, end_idx, "end", end_ty)?;
+    // Count in the wider of the two types, widening the narrower bound.
+    // Counting in a narrower start type wrapped before reaching a wider end:
+    // `lo:hi` with a u16 `lo` and a u32 `hi` past 65535 never stopped.
+    let ext_tag = if ik_signed {
+        JirTag::SExt
+    } else {
+        JirTag::ZExt
+    };
+    let idx_ty = if end_width > start_width {
+        end_ty
+    } else {
+        start_ty
+    };
+    if end_width > start_width {
+        start_ref = emit(
+            gctx,
+            JirInst {
+                tag: ext_tag,
+                a: start_ref,
+                ty: idx_ty,
+                ..Default::default()
+            },
+        );
+    } else if start_width > end_width {
+        end_ref = emit(
+            gctx,
+            JirInst {
+                tag: ext_tag,
+                a: end_ref,
+                ty: idx_ty,
+                ..Default::default()
+            },
+        );
+    }
 
     let slot = emit_alloca_hoisted(
         gctx,
@@ -9272,8 +9522,9 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
             ..Default::default()
         },
     );
-    gctx.locals.insert(var_name.clone(), slot);
-    gctx.local_types.insert(var_name.clone(), idx_ty);
+    // The index shadows an outer local of the same name for the loop only.
+    let shadowed = gctx.locals.insert(var_name.clone(), slot);
+    let shadowed_ty = gctx.local_types.insert(var_name.clone(), idx_ty);
 
     let cond_b = gctx.jfn.push_block("forcond");
     let body_b = gctx.jfn.push_block("forbody");
@@ -9282,7 +9533,7 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     emit_br(gctx, cond_b);
 
     gctx.current_block = cond_b;
-    let mut load_idx = emit(
+    let load_idx = emit(
         gctx,
         JirInst {
             tag: JirTag::Load,
@@ -9291,53 +9542,6 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
             ..Default::default()
         },
     );
-    let mut end_ref = astgen_expr(gctx, end_idx, idx_ty)?;
-    let (ik_kind, ik_width, ik_signed) = {
-        let ik = gctx.ctx.type_pool.get(idx_ty);
-        (ik.kind, ik.a, ik.kind == TypeKind::Int && ik.b != 0)
-    };
-    let end_ty = gctx.jfn.get_inst(end_ref).ty;
-    if end_ty != idx_ty {
-        let (ek_kind, ek_width, ek_signed_bit) = {
-            let ek = gctx.ctx.type_pool.get(end_ty);
-            (ek.kind, ek.a, ek.b)
-        };
-        // Same width-class (signedness bit) but different width: widen the
-        // narrower side. Otherwise the bounds are genuinely incompatible.
-        let ik_signed_bit = if ik_signed { 1 } else { 0 };
-        if ik_kind == TypeKind::Int && ek_kind == TypeKind::Int && ik_signed_bit == ek_signed_bit {
-            let tag = if ik_signed {
-                JirTag::SExt
-            } else {
-                JirTag::ZExt
-            };
-            if ik_width > ek_width {
-                end_ref = emit(
-                    gctx,
-                    JirInst {
-                        tag,
-                        a: end_ref,
-                        ty: idx_ty,
-                        ..Default::default()
-                    },
-                );
-            } else {
-                load_idx = emit(
-                    gctx,
-                    JirInst {
-                        tag,
-                        a: load_idx,
-                        ty: end_ty,
-                        ..Default::default()
-                    },
-                );
-            }
-        } else {
-            return Err("for-range bounds have mismatched types; cast one side \
-                        with `as` so both bounds agree"
-                .into());
-        }
-    }
     let cmp_tag = if ik_signed {
         JirTag::ICmpSlt
     } else {
@@ -9418,8 +9622,24 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     emit_br(gctx, cond_b);
 
     gctx.current_block = exit_b;
-    gctx.locals.remove(&var_name);
-    gctx.local_types.remove(&var_name);
+    // Hand the name back: dropping it outright made an outer `i` an
+    // "unknown variable" after `for i in ...`.
+    match shadowed {
+        Some(prev) => {
+            gctx.locals.insert(var_name.clone(), prev);
+        }
+        None => {
+            gctx.locals.remove(&var_name);
+        }
+    }
+    match shadowed_ty {
+        Some(prev) => {
+            gctx.local_types.insert(var_name.clone(), prev);
+        }
+        None => {
+            gctx.local_types.remove(&var_name);
+        }
+    }
     Ok(())
 }
 

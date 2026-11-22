@@ -1,0 +1,12 @@
+// The same wrap through a named constant, at the constant's own type.
+// expect-error: for-range end bound (-1000) does not fit `u32`
+
+const LIMIT: u32 = 1000;
+
+fn main() u8 {
+    var n: u8 = 0;
+    for i in 0:LIMIT - 2000 {
+        n = n + 1;
+    }
+    return n;
+}

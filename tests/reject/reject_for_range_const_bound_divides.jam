@@ -1,0 +1,11 @@
+// The exact-value check covers division too, not only `+ - *`.
+// expect-error: for-range end bound (-1) does not fit `u32`
+
+fn main() u8 {
+    var lo: u32 = 0;
+    var n: u8 = 0;
+    for i in lo:(4 / 2 - 3) {
+        n = n + 1;
+    }
+    return n;
+}

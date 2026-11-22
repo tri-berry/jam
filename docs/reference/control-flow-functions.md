@@ -43,8 +43,18 @@ fn fillIndices() [16]u8 {
 ```
 
 The `for` loop iterates a half-open integer range, `for i in 0:N` binds `i = 0, 1, …, N-1`.
-With a literal end bound the index is a `u64`; with a variable bound it takes that
-variable's type.
+Both bounds are evaluated once, before the first iteration; changing a variable the
+end bound reads does not move the end.
+
+The index takes its type from the bounds. A bound with no type of its own (a literal
+such as `0`, an untyped `const`, or arithmetic over those) takes the other bound's type:
+`for i in 0:n + 1` with a `u32` `n` counts in `u32`. When both bounds have a type, the
+index is the wider of the two; they must agree on signedness. When neither does
+(`0:16`, `0:(32 * 24)`), the index is a `u64`, or an `i64` if either bound is negative
+(`-3:3`).
+
+A bound made only of constants is checked at compile time: if its value does not fit
+the type it is given (`lo:(5 - 8)` with a `u32` `lo`), that is an error, not a wrap.
 
 Without a `:`, `for` walks a slice or array element-wise. The loop var binds each
 element *in place*, like `s[i]` as an lvalue, so assigning through it writes to the

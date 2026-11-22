@@ -1,0 +1,13 @@
+// Constant arithmetic in a bound is computed at the bound's type. Against a
+// u32 start, `5 - 8` wrapped to 4294967293 and the loop ran four billion
+// times instead of none.
+// expect-error: for-range end bound (-3) does not fit `u32`
+
+fn main() u8 {
+    var lo: u32 = 1;
+    var n: u8 = 0;
+    for i in lo:(5 - 8) {
+        n = n + 1;
+    }
+    return n;
+}

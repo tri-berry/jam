@@ -1,0 +1,395 @@
+// For-range bounds that are neither a bare local nor a plain literal. A
+// literal start (`0`) used to fix the index at u8 before the end bound was
+// looked at, so any other end counted in u8:
+//   - `0:(32 * 24)` computed 768 in u8, got 0, and never ran;
+//   - `0:n + 1`, `0:f()`, `0:s.n`, `0:TYPED_CONST` wrapped at 255 and never
+//     stopped once the bound passed 255;
+//   - `0:UNTYPED_CONST` and a signed `0:n + 1` were rejected outright.
+// The index now takes the wider bound's type (u64 when neither has one), and
+// both bounds are evaluated once, before the loop.
+
+const { assert } = import("test");
+
+const TYPED: u32 = 1000;
+const UNTYPED = 600;
+const ZERO = 0;
+const TWO = 2;
+const MINUS_THREE = -3;
+const Holder = struct { n: u32 };
+
+fn threeHundred() u32 { return 300; }
+
+fn countedBound(calls: *mut u32) u32 {
+    calls.* = calls.* + 1;
+    return 4;
+}
+
+tfn parenthesisedLiteralProduct() {
+    var count: u32 = 0;
+    for i in 0:(32 * 24) {
+        count = count + 1;
+    }
+    assert(count, 768);
+}
+
+tfn bareLiteralProduct() {
+    var count: u32 = 0;
+    for i in 0:32 * 24 {
+        count = count + 1;
+    }
+    assert(count, 768);
+}
+
+tfn literalExpressionThatFoldsToZero() {
+    var count: u32 = 0;
+    for i in 0:(3 - 3) {
+        count = count + 1;
+    }
+    assert(count, 0);
+}
+
+tfn typedModuleConst() {
+    var count: u32 = 0;
+    var last: u32 = 0;
+    for i in 0:TYPED {
+        last = i;
+        count = count + 1;
+    }
+    assert(count, 1000);
+    assert(last, 999);
+}
+
+tfn untypedModuleConst() {
+    var count: u32 = 0;
+    for i in 0:UNTYPED {
+        count = count + 1;
+    }
+    assert(count, 600);
+}
+
+tfn unsignedExpressionPastU8() {
+    var n: u32 = 300;
+    var count: u32 = 0;
+    var last: u32 = 0;
+    for i in 0:n + 1 {
+        last = i;
+        count = count + 1;
+    }
+    assert(count, 301);
+    assert(last, 300);
+}
+
+tfn signedExpression() {
+    var n: i32 = 300;
+    var sum: i32 = 0;
+    for i in 0:n + 1 {
+        sum = sum + i;
+    }
+    assert(sum, 45150);
+}
+
+tfn callBound() {
+    var count: u32 = 0;
+    for i in 0:threeHundred() {
+        count = count + 1;
+    }
+    assert(count, 300);
+}
+
+tfn fieldBound() {
+    var h: Holder = Holder { n: 400 };
+    var count: u32 = 0;
+    for i in 0:h.n {
+        count = count + 1;
+    }
+    assert(count, 400);
+}
+
+tfn sliceLenBound() {
+    var arr: [300]u8 = [1; 300];
+    var s: []u8 = arr[0..300];
+    var sum: u32 = 0;
+    for i in 0:s.len {
+        sum = sum + (s[i] as u32);
+    }
+    assert(sum, 300);
+}
+
+tfn castExpressionBound() {
+    var n: u32 = 300;
+    var count: u32 = 0;
+    for i in 0:(n as u64) * 2 {
+        count = count + 1;
+    }
+    assert(count, 600);
+}
+
+// The index is as wide as the wider bound, whichever side that is.
+tfn narrowStartWideEnd() {
+    var lo: u16 = 2;
+    var hi: u32 = 70000;
+    var count: u32 = 0;
+    var last: u32 = 0;
+    for i in lo:hi + 1 {
+        last = i;
+        count = count + 1;
+    }
+    assert(count, 69999);
+    assert(last, 70000);
+}
+
+tfn wideStartNarrowEnd() {
+    var lo: u32 = 2;
+    var hi: u8 = 200;
+    var count: u32 = 0;
+    var last: u32 = 0;
+    for i in lo:hi + 1 {
+        last = i;
+        count = count + 1;
+    }
+    assert(count, 199);
+    assert(last, 200);
+}
+
+// With no type on either bound the index is u64: `i * i` must not wrap.
+tfn untypedBoundsCountInU64() {
+    var top: u64 = 0;
+    for i in 0:(70000 * 1) {
+        top = i * i;
+    }
+    assert((top == 4899860001) as u8, 1);
+}
+
+tfn negativeLiteralStart() {
+    var count: i32 = 0;
+    var sum: i64 = 0;
+    var first: i64 = 0;
+    for i in -5:(2 * 3) {
+        if (count == 0) { first = i; }
+        sum = sum + i;
+        count = count + 1;
+    }
+    assert(count, 11);
+    assert((first == -5) as u8, 1);
+    assert((sum == 0) as u8, 1);
+}
+
+// Two literals with a negative start count in i64.
+tfn negativeStartLiteralEnd() {
+    var count: i32 = 0;
+    var first: i64 = 0;
+    var last: i64 = 0;
+    for i in -3:3 {
+        if (count == 0) { first = i; }
+        last = i;
+        count = count + 1;
+    }
+    assert(count, 6);
+    assert((first == -3) as u8, 1);
+    assert((last == 2) as u8, 1);
+}
+
+tfn bothLiteralsNegative() {
+    var count: i32 = 0;
+    for i in -3:-1 {
+        count = count + 1;
+    }
+    assert(count, 2);
+}
+
+// A start that is an untyped const or constant arithmetic is as typeless as
+// a literal `0`. Only a bare literal used to wait for the end bound; these
+// still counted in u8 (zero iterations, or "600 does not fit `u8`").
+tfn untypedConstStart() {
+    var count: u32 = 0;
+    for i in ZERO:(1 << 10) {
+        count = count + 1;
+    }
+    assert(count, 1024);
+    count = 0;
+    for i in TWO:UNTYPED {
+        count = count + 1;
+    }
+    assert(count, 598);
+}
+
+tfn constantArithmeticStart() {
+    var count: u32 = 0;
+    for i in (1 + 1):(32 * 24) {
+        count = count + 1;
+    }
+    assert(count, 766);
+    var n: i32 = 7;
+    var sum: i32 = 0;
+    for i in 1 + 1:n + 1 {
+        sum = sum + i;
+    }
+    assert(sum, 27);
+}
+
+// Shifts, division and remainder count as constant arithmetic too.
+tfn shiftDivideAndRemainderBounds() {
+    var count: u32 = 0;
+    for i in 0:(1 << 10) {
+        count = count + 1;
+    }
+    assert(count, 1024);
+    count = 0;
+    for i in 0:(16 * 16 / 1) {
+        count = count + 1;
+    }
+    assert(count, 256);
+    count = 0;
+    for i in 0:(7 % 4) {
+        count = count + 1;
+    }
+    assert(count, 3);
+}
+
+// A negative constant on either side makes two untyped bounds count in i64,
+// however the negative number is spelled.
+tfn negativeConstantBounds() {
+    var count: i32 = 0;
+    var first: i64 = 0;
+    for i in -(2 + 1):3 {
+        if (count == 0) { first = i; }
+        count = count + 1;
+    }
+    assert(count, 6);
+    assert((first == -3) as u8, 1);
+    count = 0;
+    for i in (0 - 3):3 {
+        count = count + 1;
+    }
+    assert(count, 6);
+    count = 0;
+    for i in MINUS_THREE:3 {
+        count = count + 1;
+    }
+    assert(count, 6);
+}
+
+tfn negativeConstStartTypedEnd() {
+    var n: i32 = 7;
+    var sum: i32 = 0;
+    for i in MINUS_THREE:n {
+        sum = sum + i;
+    }
+    assert(sum, 15);
+}
+
+// An end below the start is an empty range, not an endless one: `5 - 8`
+// used to wrap to an unsigned bound just under 2^64.
+tfn negativeConstantEndIsEmpty() {
+    var count: u32 = 0;
+    for i in 0:(5 - 8) {
+        count = count + 1;
+    }
+    assert(count, 0);
+    for i in 0:-5 {
+        count = count + 1;
+    }
+    assert(count, 0);
+    for i in 0:(4 / 2 - 3) {
+        count = count + 1;
+    }
+    assert(count, 0);
+}
+
+// A constant start too big for the end's type keeps its own width; the
+// range is then simply empty or short, never an error.
+tfn constantStartWiderThanEndType() {
+    var x: u8 = 250;
+    var count: u32 = 0;
+    for i in 1000:x + 1 {
+        count = count + 1;
+    }
+    assert(count, 0);
+    for i in 1000:x {
+        count = count + 1;
+    }
+    assert(count, 0);
+    for i in 200:x + 1 {
+        count = count + 1;
+    }
+    assert(count, 51);
+}
+
+// The index shadows an outer local for the loop only. The outer name used
+// to be deleted outright: "unknown variable `i`" after the loop.
+tfn outerLocalSurvivesShadowing() {
+    var i: u32 = 7;
+    var count: u32 = 0;
+    for i in 0:3 {
+        count = count + 1;
+    }
+    assert(count, 3);
+    assert(i, 7);
+    for i in 0:i {
+        count = count + 1;
+    }
+    assert(count, 10);
+    assert(i, 7);
+}
+
+// Constant arithmetic that stays in range is unaffected by the range check
+// on constant bounds (see reject_for_range_const_bound_*.jam).
+tfn constantArithmeticInRange() {
+    var count: u32 = 0;
+    for i in 0:(UNTYPED + 8) {
+        count = count + 1;
+    }
+    assert(count, 608);
+    count = 0;
+    for i in 0:TYPED - 200 {
+        count = count + 1;
+    }
+    assert(count, 800);
+    count = 0;
+    for i in 0:(UNTYPED * 2) / 5 {
+        count = count + 1;
+    }
+    assert(count, 240);
+}
+
+// A runtime bound may still wrap; only constants are checked.
+tfn runtimeArithmeticIsNotChecked() {
+    var n: u32 = 7;
+    var count: u32 = 0;
+    for i in 0:n - 2 {
+        count = count + 1;
+    }
+    assert(count, 5);
+}
+
+// Bounds are read once, before the first iteration.
+tfn endBoundIsNotReread() {
+    var n: u32 = 5;
+    var count: u32 = 0;
+    for i in 0:n + 0 {
+        n = n - 1;
+        count = count + 1;
+    }
+    assert(count, 5);
+    assert(n, 0);
+}
+
+tfn endBoundCallRunsOnce() {
+    var calls: u32 = 0;
+    var count: u32 = 0;
+    for i in 0:countedBound(&calls) {
+        count = count + 1;
+    }
+    assert(count, 4);
+    assert(calls, 1);
+}
+
+tfn bareVariableEndIsNotReread() {
+    var n: u32 = 5;
+    var count: u32 = 0;
+    for i in 0:n {
+        n = n - 1;
+        count = count + 1;
+    }
+    assert(count, 5);
+}

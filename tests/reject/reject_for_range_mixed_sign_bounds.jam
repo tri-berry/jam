@@ -1,0 +1,13 @@
+// Bounds of different signedness are not reconciled by widening: there is
+// no single index type that holds both.
+// expect-error: for-range bounds have mismatched types
+
+fn main() u8 {
+    var lo: u32 = 0;
+    var hi: i32 = 4;
+    var n: u8 = 0;
+    for i in lo:hi + 1 {
+        n = n + 1;
+    }
+    return n;
+}

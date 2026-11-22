@@ -1,0 +1,11 @@
+// A range counts in integers; a float bound has no index type to give.
+// expect-error: for-range bounds must be integers
+
+fn main() u8 {
+    var x: f64 = 2.5;
+    var n: u8 = 0;
+    for i in 0:x * 2.0 {
+        n = n + 1;
+    }
+    return n;
+}
