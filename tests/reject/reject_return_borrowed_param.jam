@@ -1,0 +1,26 @@
+// A returned value is owned by the caller, so a function cannot return a
+// drop-bearing value it only borrowed: the caller's copy and the argument's
+// owner would both drop it. `pass(x);` used to drop `x` twice once
+// temporaries were dropped.
+// expect-error: cannot return `t`: it is only borrowed here
+
+const Tick = struct {
+    sink: *mut u32,
+    n: u32,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+fn pass(t: Tick) Tick {
+    return t;
+}
+
+fn main() u8 {
+    var drops: u32 = 0;
+    var x: Tick = Tick { sink: &drops, n: 1 };
+    pass(x);
+    return 0;
+}

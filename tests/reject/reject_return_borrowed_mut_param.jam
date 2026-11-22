@@ -1,0 +1,24 @@
+// A `mut` parameter is borrowed too.
+// expect-error: cannot return `t`: it is only borrowed here
+
+const Tick = struct {
+    sink: *mut u32,
+    n: u32,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+fn bump(t: mut Tick) Tick {
+    t.n = t.n + 1;
+    return t;
+}
+
+fn main() u8 {
+    var drops: u32 = 0;
+    var x: Tick = Tick { sink: &drops, n: 1 };
+    bump(x);
+    return 0;
+}

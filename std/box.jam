@@ -7,7 +7,7 @@
 //
 // API:
 //   Box(T).init(v)      — alloc sizeof(T) and write v
-//   box.get()           — read by value
+//   box.get()           — read an independent copy (a clone)
 //   box.set(v)          — overwrite by value
 //   box.ptrMut()        — typed *mut[] T borrow (FFI / mutate-through)
 //   box.raw()           — *mut[] u8 borrow (libc memset / memcpy / etc.)
@@ -40,8 +40,13 @@ pub fn Box(T: type) type {
             return Box(T).init(self.ptr[0].clone());
         }
 
-        // Read the contained value by copy.
-        pub fn get(self: Self) T { return self.ptr[0]; }
+        // Read the contained value. A returned value is owned by the
+        // caller, so this CLONES it out, like `Vec`'s `v[i]`: the box
+        // keeps its value and the caller gets an independent one. For
+        // plain T the clone is the value itself. A bitwise copy here
+        // gave a drop-bearing T two owners (the box and the caller), and
+        // both dropped it. For a non-cloneable T this method withdraws.
+        pub fn get(self: Self) T { return self.ptr[0].clone(); }
 
         // Overwrite the contained value: the previous occupant drops,
         // the new value moves in.

@@ -106,10 +106,30 @@ fn boxDeep(drops: *mut u32, clones: *mut u32) {
     assert(c.get().value, 3);
 }
 
+// `b.clone()` is one clone; `c.get()` is a second, because a returned value
+// is owned by the caller and `get` clones it out of the box. That temporary
+// drops once `.value` has been read, so three values die: the original, the
+// box's clone, and the one `get` handed out.
 tfn boxCloneDeep() {
     var drops: u32 = 0;
     var clones: u32 = 0;
     boxDeep(&drops, &clones);
+    assert(clones, 2);
+    assert(drops, 3);
+}
+
+// `get` hands out an independent value. It used to be a bitwise copy, which
+// gave the boxed value two owners: binding the result dropped it twice.
+fn boxGetBound(drops: *mut u32, clones: *mut u32) u32 {
+    var b: Box(Tracked) = Box(Tracked).init(Tracked { value: 9, dropSink: drops, cloneSink: clones });
+    var got: Tracked = b.get();
+    return got.value;
+}
+
+tfn boxGetReturnsAnOwnedValue() {
+    var drops: u32 = 0;
+    var clones: u32 = 0;
+    assert(boxGetBound(&drops, &clones), 9);
     assert(clones, 1);
     assert(drops, 2);
 }

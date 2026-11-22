@@ -1,0 +1,23 @@
+// An element read out of an array leaves the array owning it as well.
+// expect-error: cannot return a drop-bearing element out of an array or slice
+
+const Tick = struct {
+    sink: *mut u32,
+    n: u32,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+fn first(a: [2]Tick) Tick {
+    return a[0];
+}
+
+fn main() u8 {
+    var drops: u32 = 0;
+    var a: [2]Tick = [Tick { sink: &drops, n: 1 }, Tick { sink: &drops, n: 2 }];
+    first(a);
+    return 0;
+}

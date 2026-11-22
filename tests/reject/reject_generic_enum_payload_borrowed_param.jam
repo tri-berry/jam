@@ -1,0 +1,27 @@
+// A generic enum's variant captures its payload like any other enum's, so
+// a borrowed parameter cannot go there. Only non-generic enums were checked;
+// `Option(T).Some(t)` slipped through and gave the value two owners.
+// expect-error: cannot move drop-bearing `t` out of a `let` parameter
+
+const { Option } = import("std/option");
+
+const Tick = struct {
+    sink: *mut u32,
+    n: u32,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+fn wrap(t: Tick) Option(Tick) {
+    return Option(Tick).Some(t);
+}
+
+fn main() u8 {
+    var drops: u32 = 0;
+    var x: Tick = Tick { sink: &drops, n: 1 };
+    wrap(x);
+    return 0;
+}

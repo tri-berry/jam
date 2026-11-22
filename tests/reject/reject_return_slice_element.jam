@@ -1,0 +1,23 @@
+// A slice is a view: its elements belong to the storage it views.
+// expect-error: cannot return a drop-bearing element out of an array or slice
+
+const Tick = struct {
+    sink: *mut u32,
+    n: u32,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+fn first(s: []Tick) Tick {
+    return s[0];
+}
+
+fn main() u8 {
+    var drops: u32 = 0;
+    var a: [2]Tick = [Tick { sink: &drops, n: 1 }, Tick { sink: &drops, n: 2 }];
+    first(a[0..2]);
+    return 0;
+}

@@ -142,6 +142,41 @@ fn readFile(path: []u8) i32 {
 A value *moved* into another function (via the `move` mode) becomes uninitialized in
 the caller, so the drop fires at the new owner's scope exit, never twice.
 
+A function's return value is owned by its caller. Bound to a name, it drops at that
+name's scope exit. Bound to nothing, it is a temporary and still drops exactly once:
+a call statement whose result is discarded (`makeThing();`) drops it on the spot, and
+a call result read for a plain scalar field (`makeThing().count`) drops as soon as the
+field is out, wherever the expression sits (an initializer, a condition, a loop bound,
+a `return`).
+
+```jam
+fn count() u32 {
+    openFile("log.txt");                 // result dropped here
+    return openFile("data.bin").size;    // dropped once `size` is read
+}
+```
+
+Because a returned value has exactly one owner, a function may only return a
+drop-bearing value it owns: a value it built, a local, a `move` parameter, a clone.
+Returning one it only borrows is a compile error, since the caller and the original
+owner would both drop it:
+
+```jam
+fn pass(t: Tick) Tick { return t; }           // error: `t` is only borrowed here
+fn first(a: [2]Tick) Tick { return a[0]; }    // error: the array keeps its copy
+fn copy(t: Tick) Tick { return t.clone(); }   // fine: an independent value
+```
+
+The same holds for putting a borrowed parameter into an enum payload
+(`Option(T).Some(t)`). Containers follow the rule too: `Vec`'s `v[i]` and `Box.get()`
+clone the element out. Reads through a raw pointer (`p.*`, `self.ptr[i]`) are not
+checked; that is how a container moves an element out, and keeping one owner there
+is the author's job.
+
+A temporary read for a field that could point into it (a pointer, a slice, a nested
+aggregate) is left alive and is not dropped yet; bind it to a name when its drop
+matters. A payload-less enum field is a plain tag and counts as a scalar.
+
 A `move` parameter is owned by the callee: it drops when the function exits, unless
 the body moves it onward: into a container slot, a struct-literal field, another
 `move` call, or a `return`. Binding a bare drop-bearing value to a new name

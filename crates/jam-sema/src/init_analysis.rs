@@ -1270,9 +1270,49 @@ impl<'a, 'ctx> Analyzer<'a, 'ctx> {
             let method = self.str_name(self.extra(extra));
             if !recv_name.is_empty() && self.is_enum_variant_ctor(&recv_name, &method) {
                 self.apply_payload_moves(extra + 2, arg_count, &mut r.state);
+            } else if self
+                .ctx
+                .enum_variants_of_type(recv_ty)
+                .is_some_and(|vs| vs.iter().any(|v| v.name == method))
+            {
+                // A generic enum's variant (`Option(T).Some(x)`) is not found
+                // by name above. Its payload captures the value all the same,
+                // so a borrowed parameter cannot be put there: the enum and
+                // the parameter's owner would both drop it.
+                for i in 0..arg_count {
+                    let arg_idx = NodeIdx::new(self.extra(extra + 2 + i));
+                    if self.node_tag(arg_idx) == AstTag::Variable {
+                        let src = self.str_name(self.ctx.node_store.get(arg_idx).lhs);
+                        if self.binding_is_drop_bearing(&src) {
+                            self.reject_move_out_of_borrowed_param(&src, arg_idx);
+                        }
+                    }
+                }
             }
         }
         r
+    }
+
+    /// Report moving drop-bearing `name` when it is a `let`/`mut` parameter:
+    /// borrowed, not owned.
+    fn reject_move_out_of_borrowed_param(&mut self, name: &str, anchor: NodeIdx) {
+        if self.decl_depth.contains_key(name) {
+            return;
+        }
+        if let Some(&mode) = self.param_modes.get(name)
+            && mode != ParamMode::Move
+        {
+            let mode_word = if mode == ParamMode::Mut { "mut" } else { "let" };
+            self.emit_error(
+                format!(
+                    "cannot move drop-bearing `{name}` out of a `{mode_word}` \
+                     parameter — it is borrowed, not owned; declare the parameter \
+                     `move` to take ownership"
+                ),
+                anchor,
+                name.to_string(),
+            );
+        }
     }
 
     /// Apply the enum-payload capture rule: a bare drop-bearing payload arg
@@ -1335,20 +1375,7 @@ impl<'a, 'ctx> Analyzer<'a, 'ctx> {
                     // Moving a drop-bearing value out of a borrowed parameter is
                     // rejected — it is borrowed, not owned. This is the
                     // `Vec(T).filled` trigger (`value: T` is a `let` param).
-                    if let Some(&mode) = self.param_modes.get(name)
-                        && mode != ParamMode::Move
-                    {
-                        let mode_word = if mode == ParamMode::Mut { "mut" } else { "let" };
-                        self.emit_error(
-                            format!(
-                                "cannot move drop-bearing `{name}` out of a `{mode_word}` \
-                                 parameter — it is borrowed, not owned; declare the parameter \
-                                 `move` to take ownership"
-                            ),
-                            anchor,
-                            name.to_string(),
-                        );
-                    }
+                    self.reject_move_out_of_borrowed_param(name, anchor);
                     // Unknown/global name: just record the state.
                 }
                 Some(dd) if dd != self.cond_depth => {

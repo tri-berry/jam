@@ -393,6 +393,68 @@ fn consume_moved_slot(gctx: &mut AstGenCtx, slot: JirRef) {
     }
 }
 
+/// Whether `ty` is a plain scalar: an integer, float, bool, or an enum with
+/// no payloads (a bare tag). Such a value cannot point into anything, so it
+/// outlives whatever it was read from.
+fn is_plain_scalar(gctx: &AstGenCtx, ty: TypeIdx) -> bool {
+    if ty.is_none() {
+        return false;
+    }
+    if gctx.ctx.enum_name_of(ty).is_some() {
+        return !gctx.ctx.enum_has_payload(ty).unwrap_or(true);
+    }
+    matches!(
+        gctx.ctx.type_pool.get(resolve_for_cmp(gctx.ctx, ty)).kind,
+        TypeKind::Int | TypeKind::Float | TypeKind::Bool
+    )
+}
+
+/// Run the drop glue of a call result that no binding owns. A function's
+/// return value belongs to its caller; when the caller binds it nowhere it
+/// is a temporary, and this is where it dies. The value is spilled to a
+/// slot first, since drops work on storage.
+fn drop_unowned_value(gctx: &mut AstGenCtx, value: JirRef, ty: TypeIdx) {
+    let slot = emit_alloca_hoisted(
+        gctx,
+        JirInst {
+            tag: JirTag::Alloca,
+            ty,
+            ..Default::default()
+        },
+    );
+    emit(
+        gctx,
+        JirInst {
+            tag: JirTag::Store,
+            a: slot,
+            b: value,
+            ..Default::default()
+        },
+    );
+    emit_drop_in_place(gctx, slot, ty);
+}
+
+/// Lower one statement. A call whose drop-bearing result is thrown away
+/// (`makeThing();`) owns that result, so it drops it; the value used to be
+/// forgotten and its `drop` never ran.
+fn astgen_stmt(gctx: &mut AstGenCtx, stmt: NodeIdx) -> Result<(), String> {
+    let tag = gctx.ctx.node_store.get(stmt).tag;
+    let r = astgen_expr(gctx, stmt, TypeIdx::NONE)?;
+    // Any call form: a function or method call, an enum variant constructor
+    // (`Option(T).Some(x);`) or a synthesized `.clone()`. Each makes a new
+    // value, whatever instruction it lowers to.
+    if matches!(tag, AstTag::Call | AstTag::TypeMethodCall)
+        && r != NO_JIR_REF
+        && !block_has_terminator(gctx)
+    {
+        let ty = gctx.jfn.get_inst(r).ty;
+        if !ty.is_none() && gctx.ctx.type_needs_drop(ty) {
+            drop_unowned_value(gctx, r, ty);
+        }
+    }
+    Ok(())
+}
+
 /// Format an astgen failure anchored at `node` as `file:line: error: message`.
 /// The file is the context's current display file; the line is `node`'s
 /// parse-time line.
@@ -468,6 +530,76 @@ fn reject_drop_bearing_field_extract(
              out (`.clone()`) or move the whole value"
         ),
     ))
+}
+
+/// A returned value is owned by the caller, so a function may only return a
+/// drop-bearing value it owns. Returning one it merely borrows hands the
+/// caller a second copy of a value that still has its owner, and both drop
+/// it: `fn pass(t: Tick) Tick { return t; }` followed by `pass(x);` dropped
+/// `x` twice. Rejected here:
+///
+///   * a bare name the function does not own: a default- or `mut`-mode
+///     parameter, or a `for`-each element;
+///   * an element read out of an array or slice (`a[0]`, `s[i]`), whose
+///     storage keeps its own copy.
+///
+/// Reads through a raw pointer (`p.*`, `self.ptr[i]`) are the pointer world
+/// and stay the author's responsibility: that is how a container moves an
+/// element out. Field extracts have their own check.
+fn reject_borrowed_return(
+    gctx: &AstGenCtx,
+    val_idx: NodeIdx,
+    ret_ty: TypeIdx,
+) -> Result<(), String> {
+    if ret_ty.is_none() || !gctx.ctx.type_needs_drop(ret_ty) {
+        return Ok(());
+    }
+    let n = *gctx.ctx.node_store.get(val_idx);
+    match n.tag {
+        AstTag::Variable => {
+            let name = str_at(gctx, n.lhs);
+            let Some(&slot) = gctx.locals.get(&name) else {
+                return Ok(());
+            };
+            let owned = gctx
+                .drop_scopes
+                .iter()
+                .any(|scope| scope.iter().any(|d| d.slot == slot));
+            if owned {
+                return Ok(());
+            }
+            let msg = format!(
+                "cannot return `{name}`: it is only borrowed here, and a returned value is owned \
+                 by the caller, so both would drop it; return `{name}.clone()`, or take it by \
+                 `move`"
+            );
+            Err(fail_node(gctx, val_idx, &msg))
+        }
+        AstTag::Index => {
+            let Some(base_ty) = peek_lvalue_chain_type(gctx, NodeIdx::new(n.lhs)) else {
+                return Ok(());
+            };
+            let kind = gctx
+                .ctx
+                .type_pool
+                .get(resolve_for_cmp(gctx.ctx, base_ty))
+                .kind;
+            if !matches!(
+                kind,
+                TypeKind::Array | TypeKind::ArrayExpr | TypeKind::Slice
+            ) {
+                return Ok(());
+            }
+            Err(fail_node(
+                gctx,
+                val_idx,
+                "cannot return a drop-bearing element out of an array or slice: the storage keeps \
+                 its copy and a returned value is owned by the caller, so both would drop it; \
+                 clone the element out (`.clone()`)",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// If the return expr is a bare `Variable` naming a tracked drop local, return
@@ -7564,7 +7696,7 @@ fn astgen_match(gctx: &mut AstGenCtx, n: &AstNode, expected: TypeIdx) -> Result<
                     },
                 );
             } else {
-                astgen_expr(gctx, stmt, TypeIdx::NONE)?;
+                astgen_stmt(gctx, stmt)?;
             }
             if is_tail && divergent {
                 arm_diverged = true;
@@ -8475,7 +8607,7 @@ fn astgen_member_access(
         ));
     };
     let field_ty = fields[idx].1;
-    Ok(emit(
+    let field = emit(
         gctx,
         JirInst {
             tag: JirTag::FieldAccess,
@@ -8484,7 +8616,20 @@ fn astgen_member_access(
             ty: field_ty,
             ..Default::default()
         },
-    ))
+    );
+    // `make().n`: the call's result is a temporary, and once a plain scalar
+    // has been read out of it nothing can still refer to it, so it drops
+    // here. It used to be forgotten: `for i in 0:make().n`, `if (make().ok)`
+    // and `var x = make().n` all skipped the value's `drop`. A field that
+    // could point into the value (a pointer, a slice, a nested aggregate)
+    // keeps the temporary alive, undropped, as before.
+    if matches!(base_tag, AstTag::Call | AstTag::TypeMethodCall)
+        && is_plain_scalar(gctx, field_ty)
+        && gctx.ctx.type_needs_drop(base_ty)
+    {
+        drop_unowned_value(gctx, base_ref, base_ty);
+    }
+    Ok(field)
 }
 
 /// Lower a `StructLit` (`lhs`=type TypeIdx or 0, `rhs`=ExtraIdx →
@@ -8938,6 +9083,7 @@ fn astgen_return(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
         // aggregate is rejected — the caller's copy and the aggregate's glue
         // would both drop the payload.
         reject_drop_bearing_field_extract(gctx, val_idx, ret_ty, "return")?;
+        reject_borrowed_return(gctx, val_idx, ret_ty)?;
         // sret (indirect) returns place the value directly into the return slot:
         // byref producers (StructLit / sret Call) write through `SretArg`, and
         // the function returns void. The `SretArg` is emitted eagerly, even
@@ -9132,7 +9278,7 @@ fn astgen_if(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
         push_drop_scope(gctx);
         for i in 0..count {
             let s = NodeIdx::new(gctx.ctx.node_store.get_extra(ExtraIdx::new(start + i)));
-            astgen_expr(gctx, s, TypeIdx::NONE)?;
+            astgen_stmt(gctx, s)?;
         }
         pop_drop_scope_emitting(gctx);
         // Only open a continuation block if the arm DIVERGED (return/break/
@@ -9171,7 +9317,7 @@ fn astgen_if(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     push_drop_scope(gctx);
     for i in 0..then_count {
         let s = NodeIdx::new(gctx.ctx.node_store.get_extra(ExtraIdx::new(extra + 2 + i)));
-        astgen_expr(gctx, s, TypeIdx::NONE)?;
+        astgen_stmt(gctx, s)?;
     }
     pop_drop_scope_emitting(gctx);
     if !block_has_terminator(gctx) {
@@ -9188,7 +9334,7 @@ fn astgen_if(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
                     .node_store
                     .get_extra(ExtraIdx::new(extra + 2 + then_count + i)),
             );
-            astgen_expr(gctx, s, TypeIdx::NONE)?;
+            astgen_stmt(gctx, s)?;
         }
         pop_drop_scope_emitting(gctx);
         if !block_has_terminator(gctx) {
@@ -9229,7 +9375,7 @@ fn astgen_while(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     gctx.runtime_cond_depth += 1;
     for i in 0..body_count {
         let s = NodeIdx::new(gctx.ctx.node_store.get_extra(ExtraIdx::new(extra + 1 + i)));
-        astgen_expr(gctx, s, TypeIdx::NONE)?;
+        astgen_stmt(gctx, s)?;
     }
     gctx.runtime_cond_depth -= 1;
     pop_drop_scope_emitting(gctx);
@@ -9696,7 +9842,7 @@ fn astgen_for(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     gctx.runtime_cond_depth += 1;
     for i in 0..body_count {
         let s = NodeIdx::new(gctx.ctx.node_store.get_extra(ExtraIdx::new(extra + 4 + i)));
-        astgen_expr(gctx, s, TypeIdx::NONE)?;
+        astgen_stmt(gctx, s)?;
     }
     gctx.runtime_cond_depth -= 1;
     pop_drop_scope_emitting(gctx);
@@ -9929,7 +10075,7 @@ fn astgen_for_each(gctx: &mut AstGenCtx, n: &AstNode) -> Result<(), String> {
     gctx.runtime_cond_depth += 1;
     for i in 0..body_count {
         let s = NodeIdx::new(gctx.ctx.node_store.get_extra(ExtraIdx::new(extra + 4 + i)));
-        astgen_expr(gctx, s, TypeIdx::NONE)?;
+        astgen_stmt(gctx, s)?;
     }
     gctx.runtime_cond_depth -= 1;
     pop_drop_scope_emitting(gctx);
@@ -10259,7 +10405,7 @@ pub fn astgen_body_into(
     }
     let body = fn_ast.body.clone();
     for stmt in body {
-        if let Err(e) = astgen_expr(&mut gctx, stmt, TypeIdx::NONE) {
+        if let Err(e) = astgen_stmt(&mut gctx, stmt) {
             return finish(&gctx, Some(e));
         }
     }

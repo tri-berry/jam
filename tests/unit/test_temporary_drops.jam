@@ -1,0 +1,308 @@
+// A function's return value is owned by its caller. When the caller binds
+// it nowhere it is a temporary, and it must still be dropped exactly once.
+// Temporaries used to be forgotten: `make().n`, a discarded `make();`, and
+// a loop bound or condition reading a field of a call result all skipped
+// the value's `drop`.
+//
+// Two shapes are dropped: a call result read for a plain scalar field (it
+// drops once the scalar is out), and a call statement whose result is
+// thrown away. Each test counts drops through a sink.
+
+const { assert } = import("test");
+const { Vec } = import("std/collections");
+const { Option } = import("std/option");
+
+const Tick = struct {
+    sink: *mut u32,
+    n: u32,
+    ok: bool,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+
+    cfn clone(self: Tick) Tick {
+        return Tick { sink: self.sink, n: self.n, ok: self.ok };
+    }
+};
+
+// Returned through a hidden pointer rather than in registers.
+const Big = struct {
+    sink: *mut u32,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+
+    cfn drop(self: mut Big) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+// No drop of its own; its field has one.
+const Wrap = struct { inner: Tick, k: u32 };
+
+const Color = enum { Red, Green };
+const Painted = struct { t: Tick, col: Color };
+
+fn mk(sink: *mut u32) Tick { return Tick { sink: sink, n: 3, ok: true }; }
+fn mkBig(sink: *mut u32) Big { return Big { sink: sink, a: 1, b: 2, c: 3, d: 4 }; }
+fn mkWrap(sink: *mut u32) Wrap { return Wrap { inner: mk(sink), k: 9 }; }
+fn mkPainted(sink: *mut u32) Painted { return Painted { t: mk(sink), col: Color.Green }; }
+fn plain() u32 { return 5; }
+
+// The ways a function may return a drop-bearing value: each one returns
+// something it owns. (Returning a borrowed value is rejected; see
+// tests/reject/reject_return_*.jam.)
+fn returnMoveParam(t: move Tick) Tick { return t; }
+fn returnCloneOfBorrowed(t: Tick) Tick { return t.clone(); }
+fn returnOwnedLocal(sink: *mut u32) Tick {
+    var t: Tick = mk(sink);
+    return t;
+}
+fn returnMatchPayload(o: move Option(Tick), sink: *mut u32) Tick {
+    match (o) {
+        Some(x) { return x; }
+        None { return mk(sink); }
+    }
+    return mk(sink);
+}
+// Plain data may always be read out of borrowed storage.
+fn returnPlainElement(a: [2]u32) u32 { return a[1]; }
+fn twice(v: u32) u32 { return v * 2; }
+fn consume(t: move Tick) u32 { return t.n; }
+
+fn fieldOfTemporaryReturned(sink: *mut u32) u32 {
+    return mk(sink).n + 1;
+}
+
+fn earlyReturnWithLiveLocal(sink: *mut u32) u32 {
+    var held: Tick = mk(sink);
+    if (held.ok) {
+        return mk(sink).n + held.n;
+    }
+    return 0;
+}
+
+tfn fieldReadInInitializer() {
+    var drops: u32 = 0;
+    var x: u32 = mk(&drops).n;
+    assert(x, 3);
+    assert(drops, 1);
+}
+
+tfn discardedCallStatement() {
+    var drops: u32 = 0;
+    mk(&drops);
+    assert(drops, 1);
+    mk(&drops);
+    mk(&drops);
+    assert(drops, 3);
+}
+
+tfn fieldReadAsCallArgument() {
+    var drops: u32 = 0;
+    assert(twice(mk(&drops).n), 6);
+    assert(drops, 1);
+}
+
+tfn fieldReadInIfCondition() {
+    var drops: u32 = 0;
+    var taken: u32 = 0;
+    if (mk(&drops).ok) {
+        taken = 1;
+    }
+    assert(taken, 1);
+    assert(drops, 1);
+}
+
+// The condition runs three times: true, true, false.
+tfn fieldReadInWhileCondition() {
+    var drops: u32 = 0;
+    var c: u32 = 0;
+    while (mk(&drops).n == 3 && c < 2) {
+        c = c + 1;
+    }
+    assert(c, 2);
+    assert(drops, 3);
+}
+
+// A range bound is read once, so its temporary drops once.
+tfn fieldReadInForBound() {
+    var drops: u32 = 0;
+    var c: u32 = 0;
+    for i in 0:mk(&drops).n {
+        c = c + 1;
+    }
+    assert(c, 3);
+    assert(drops, 1);
+}
+
+tfn twoTemporariesInOneExpression() {
+    var drops: u32 = 0;
+    var c: u32 = mk(&drops).n + mk(&drops).n;
+    assert(c, 6);
+    assert(drops, 2);
+}
+
+tfn fieldReadInReturn() {
+    var drops: u32 = 0;
+    assert(fieldOfTemporaryReturned(&drops), 4);
+    assert(drops, 1);
+}
+
+// The temporary and the local each drop once on the early return.
+tfn temporaryBesideALiveLocal() {
+    var drops: u32 = 0;
+    assert(earlyReturnWithLiveLocal(&drops), 6);
+    assert(drops, 2);
+}
+
+tfn largeStructTemporaries() {
+    var drops: u32 = 0;
+    mkBig(&drops);
+    assert(drops, 1);
+    var c: u64 = mkBig(&drops).c;
+    assert(c as u32, 3);
+    assert(drops, 2);
+}
+
+// The temporary has no drop of its own, but its field does.
+tfn temporaryWithADropBearingField() {
+    var drops: u32 = 0;
+    var k: u32 = mkWrap(&drops).k;
+    assert(k, 9);
+    assert(drops, 1);
+    mkWrap(&drops);
+    assert(drops, 2);
+}
+
+// Not evaluated, so nothing to drop.
+tfn shortCircuitedTemporaryIsNeverMade() {
+    var drops: u32 = 0;
+    var c: u32 = 0;
+    if (c == 1 && mk(&drops).ok) {
+        c = 5;
+    }
+    assert(c, 0);
+    assert(drops, 0);
+}
+
+tfn discardedInLoopAndMatchArm() {
+    var drops: u32 = 0;
+    for i in 0:3 {
+        mk(&drops);
+    }
+    assert(drops, 3);
+    var c: u32 = 0;
+    match (c) {
+        0 {
+            mk(&drops);
+            c = 7;
+        }
+        _ { c = 1; }
+    }
+    assert(c, 7);
+    assert(drops, 4);
+}
+
+// A discarded `pop()` owns the element it took out of the vector.
+fn popAndDiscard(sink: *mut u32) u32 {
+    var v: Vec(Tick) = Vec(Tick).empty();
+    v.push(mk(sink));
+    v.push(mk(sink));
+    v.pop();
+    return v.len();
+}
+
+tfn discardedPopDropsItsElement() {
+    var drops: u32 = 0;
+    assert(popAndDiscard(&drops), 1);
+    assert(drops, 2);
+}
+
+// An enum variant constructor makes a value like any call does.
+tfn discardedEnumConstructor() {
+    var drops: u32 = 0;
+    Option(Tick).Some(mk(&drops));
+    assert(drops, 1);
+}
+
+// So does the compiler's own field-wise or element-wise `.clone()`.
+tfn discardedSynthesizedClone() {
+    var drops: u32 = 0;
+    var w: Wrap = Wrap { inner: mk(&drops), k: 2 };
+    w.clone();
+    assert(drops, 1);
+    var a: [2]Tick = [mk(&drops), mk(&drops)];
+    a.clone();
+    assert(drops, 3);
+}
+
+// A payload-less enum is a bare tag: reading one out frees the temporary.
+tfn enumTagFieldRead() {
+    var drops: u32 = 0;
+    var green: u32 = 0;
+    if (mkPainted(&drops).col == Color.Green) {
+        green = 1;
+    }
+    assert(green, 1);
+    assert(drops, 1);
+}
+
+tfn functionsReturnOnlyWhatTheyOwn() {
+    var drops: u32 = 0;
+    assert(returnMoveParam(mk(&drops)).n, 3);
+    assert(drops, 1);
+    assert(returnOwnedLocal(&drops).n, 3);
+    assert(drops, 2);
+    assert(returnMatchPayload(Option(Tick).Some(mk(&drops)), &drops).n, 3);
+    assert(drops, 3);
+    var a: [2]u32 = [4, 5];
+    assert(returnPlainElement(a), 5);
+}
+
+fn cloneOfBorrowed(sink: *mut u32) u32 {
+    var t: Tick = mk(sink);
+    return returnCloneOfBorrowed(t).n;
+}
+
+// The clone and the original each drop once.
+tfn cloneOutOfABorrow() {
+    var drops: u32 = 0;
+    assert(cloneOfBorrowed(&drops), 3);
+    assert(drops, 2);
+}
+
+// Values that do have an owner are still dropped by it, once.
+tfn ownedValuesAreNotDroppedTwice() {
+    var drops: u32 = 0;
+    assert(consume(mk(&drops)), 3);
+    assert(drops, 1);
+    assert(plain(), 5);
+    plain();
+    assert(drops, 1);
+}
+
+fn boundToALocal(sink: *mut u32) u32 {
+    var t: Tick = mk(sink);
+    return t.n;
+}
+
+tfn boundResultDropsAtScopeEnd() {
+    var drops: u32 = 0;
+    assert(boundToALocal(&drops), 3);
+    assert(drops, 1);
+}
+
+// A field that could point into the temporary keeps it alive, undropped:
+// dropping it here could free what the pointer refers to. Still a leak;
+// it needs a lifetime rule for temporaries, not a drop.
+tfn pointerFieldLeavesTheTemporaryAlone() {
+    var drops: u32 = 0;
+    var p: *mut u32 = mk(&drops).sink;
+    assert(drops, 0);
+    assert(p.*, 0);
+}

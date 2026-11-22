@@ -1,0 +1,26 @@
+// A `for`-each variable is the element in place, not an owned copy.
+// expect-error: cannot return `e`: it is only borrowed here
+
+const Tick = struct {
+    sink: *mut u32,
+    n: u32,
+
+    cfn drop(self: mut Tick) {
+        var p: *mut u32 = self.sink;
+        p.* = p.* + 1;
+    }
+};
+
+fn firstOf(s: []Tick, fallback: move Tick) Tick {
+    for e in s {
+        return e;
+    }
+    return fallback;
+}
+
+fn main() u8 {
+    var drops: u32 = 0;
+    var a: [1]Tick = [Tick { sink: &drops, n: 1 }];
+    firstOf(a[0..1], Tick { sink: &drops, n: 9 });
+    return 0;
+}
