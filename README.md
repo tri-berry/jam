@@ -11,6 +11,10 @@
   </p>
 </p>
 
+Tangled: [tangled.org/jamlang.tngl.sh/jam](https://tangled.org/jamlang.tngl.sh/jam)
+
+GitHub: [github.com/tri-berry/jam](https://github.com/tri-berry/jam)
+
 Jam is at an early [v0.0.1](https://github.com/tri-berry/jam/releases/tag/v0.0.1) release, and I've disabled issues and pull requests on the repo. I'll re-enable both after the v0.1 release and once there's a proper documentation website. If there's anything you'd like to ask directly, feel free to send me an email.
 
 Jam will move to an org in the future, but right now it's mostly me maintaining the language and I'm considering testing other options besides GitHub, so I'd like to wait a bit before starting to move things around.
