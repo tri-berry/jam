@@ -10,15 +10,15 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 authors = ["Raphael Amorim <rapha850@gmail.com>"]
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 keywords = ["compiler"]
 rust-version = "1.100.0"
-repository = "https://github.com/tri-berry/jam"
+repository = "https://tangled.org/jamlang.tngl.sh/jam"
 homepage = "https://jamlang.org"
-documentation = "https://github.com/tri-berry/jam#readme"
+documentation = "https://tangled.org/jamlang.tngl.sh/jam#readme"
 readme = "README.md"
 
 [workspace.dependencies]
